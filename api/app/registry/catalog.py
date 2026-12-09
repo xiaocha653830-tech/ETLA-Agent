@@ -408,6 +408,70 @@ _OPERATORS: tuple[OperatorDetail, ...] = (
             _attr("schema", AttributeType.MAP, False, "字段结构"),
         ],
     ),
+    # ---------- Transform（SeaTunnel 2.3.13 内置 transforms-v2） ----------
+    _op(
+        "seatunnel.transform.FieldMapper",
+        OperatorType.TRANSFORM,
+        "seatunnel-transforms-v2",
+        "字段选择、重命名与顺序映射（SeaTunnel 内置 FieldMapper Transform）",
+        [
+            _attr(
+                "plugin_input",
+                AttributeType.STRING,
+                False,
+                "上游数据集名称（由渲染器按 DAG 链路自动绑定）",
+            ),
+            _attr(
+                "plugin_output",
+                AttributeType.STRING,
+                False,
+                "下游数据集名称（由渲染器按 DAG 链路自动绑定）",
+            ),
+            _attr(
+                "field_mapper",
+                AttributeType.MAP,
+                True,
+                "字段映射表，键为源字段名，值为目标字段名；未列出的字段将被丢弃",
+            ),
+        ],
+        dialect_constraints=[
+            (
+                "FieldMapper 仅支持字段选择、重命名与重排，不支持表达式或类型转换；"
+                "涉及转换时请改用 seatunnel.transform.Sql。"
+            ),
+            "field_mapper 中所有源字段名必须真实存在于上游 Schema，否则作业初始化失败。",
+        ],
+    ),
+    _op(
+        "seatunnel.transform.Sql",
+        OperatorType.TRANSFORM,
+        "seatunnel-transforms-v2",
+        "通过内置 SQL 引擎执行字段选择、重命名与受控类型/字符串转换（SeaTunnel Sql Transform）",
+        [
+            _attr(
+                "plugin_input",
+                AttributeType.STRING,
+                False,
+                "上游数据集名称（须与 query 的 FROM 表名一致，由渲染器自动绑定）",
+            ),
+            _attr(
+                "plugin_output",
+                AttributeType.STRING,
+                False,
+                "下游数据集名称（由渲染器按 DAG 链路自动绑定）",
+            ),
+            _attr(
+                "query",
+                AttributeType.STRING,
+                True,
+                "受控 SQL 查询语句（仅允许白名单内的 SELECT / CAST / TRIM / UPPER / LOWER 映射）",
+            ),
+        ],
+        dialect_constraints=[
+            "query 的 FROM 表名必须与 plugin_input 一致。",
+            "严禁直接拼接用户自由 SQL；字段转换必须来自受控白名单。",
+        ],
+    ),
 )
 
 #: 受管算子总数（P0 子集）。

@@ -31,6 +31,7 @@ from app.core.config import settings
 from app.registry.catalog import get_operator
 from app.services.config_renderer import render_seatunnel_config
 from app.services.endpoint_context import EndpointContext
+from app.services.field_mapping import parse_transform
 from app.services.llm import LLMClient
 from app.services.prompts import (
     build_operator_messages,
@@ -145,12 +146,30 @@ def _normalize_mappings(raw: Any) -> list[dict[str, Any]]:
         target_field = str(item.get("target_field") or "").strip()
         if not source_field or not target_field:
             continue
+        raw_transform = item.get("transform")
+        transform_text = (
+            raw_transform.strip()
+            if isinstance(raw_transform, str) and raw_transform.strip()
+            else None
+        )
+        if transform_text is not None:
+            spec, err = parse_transform(transform_text)
+            # 命中白名单时规范化为标准标识；未命中时原样保留，交由门禁/渲染器明确报错，不静默丢弃。
+            if err is None and spec is not None:
+                transform_value: str | None = spec.canonical
+            elif err is None:
+                transform_value = None
+            else:
+                transform_value = transform_text
+        else:
+            transform_value = None
+
         level = item.get("sensitivity_level")
         mappings.append(
             {
                 "source_field": source_field,
                 "target_field": target_field,
-                "transform": (str(item["transform"]) if item.get("transform") else None),
+                "transform": transform_value,
                 "sensitivity_level": (
                     str(level) if isinstance(level, str) and level in _LEVELS else None
                 ),
@@ -279,6 +298,15 @@ def build_generation_graph(llm: LLMClient, checkpointer: Any):
             warnings.append(f"以下源字段未映射到目标端：{joined}")
         warnings.extend(str(item) for item in (response.get("warnings") or []))
 
+        normalized_mappings = _normalize_mappings(response.get("field_mappings"))
+        for mapping in normalized_mappings:
+            if mapping.get("transform") is not None:
+                _, err = parse_transform(mapping["transform"])
+                if err is not None:
+                    warnings.append(
+                        f"字段 {mapping['source_field']} -> {mapping['target_field']}：{err}"
+                    )
+
         parsed = state.get("parsed") or {}
         plan: dict[str, Any] = {
             "name": str(
@@ -294,7 +322,7 @@ def build_generation_graph(llm: LLMClient, checkpointer: Any):
                 response.get("target_table") or parsed.get("target_table") or ""
             ),
             "steps": state.get("steps") or [],
-            "field_mappings": _normalize_mappings(response.get("field_mappings")),
+            "field_mappings": normalized_mappings,
             # FR-32：质量契约由数据工程师显式声明，模型不生成
             "quality_rules": [],
         }

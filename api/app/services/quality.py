@@ -52,12 +52,18 @@ def compile_quality_config(
     _identifier(source_table)
     _identifier(shadow_table)
     error_table = error_table_name(shadow_table)
+    has_existing_transform = "\ntransform {" in config
     if (
         config.count("  Jdbc {") != 1
         or config.count("  Doris {") != 1
         or config.count("\nsink {") != 1
         or config.count(f'table = "{shadow_table}"') != 1
-        or "\ntransform {" in config
+    ):
+        raise DataplaneProtocolError("冻结配置不符合单源单目标质量分流结构")
+
+    if has_existing_transform and (
+        'plugin_output = "mapped_stream"' not in config
+        or 'plugin_input = "mapped_stream"' not in config
     ):
         raise DataplaneProtocolError("冻结配置不符合单源单目标质量分流结构")
 
@@ -86,11 +92,11 @@ def compile_quality_config(
             raise DataplaneProtocolError(f"SeaTunnel 2.3.13 暂无法安全执行 {kind} 规则")
         field_rules.append("    { " + ", ".join(options) + " }")
 
-    transform = "\n".join(
+    upstream_stream = "mapped_stream" if has_existing_transform else "source_orders"
+    quality_plugins = "\n".join(
         [
-            "transform {",
             "  TableRename {",
-            '    plugin_input = "source_orders"',
+            f'    plugin_input = "{upstream_stream}"',
             '    plugin_output = "renamed_orders"',
             "    replacements_with_regex = [",
             "      { replace_from = " + _hocon(f"^{re.escape(source_table)}$")
@@ -106,12 +112,27 @@ def compile_quality_config(
             ",\n".join(field_rules),
             "    ]",
             "  }",
-            "}",
         ]
     )
-    config = config.replace('  Jdbc {', '  Jdbc {\n    plugin_output = "source_orders"', 1)
-    config = config.replace("\nsink {", "\n" + transform + "\nsink {", 1)
-    config = config.replace('  Doris {', '  Doris {\n    plugin_input = "validated_orders"', 1)
+
+    if has_existing_transform:
+        # 先把 Sink 的上游从 mapped_stream 改接到 validated_orders，再插入质量分流算子，
+        # 避免误替换 TableRename 自身的 plugin_input = "mapped_stream"。
+        config = config.replace(
+            'plugin_input = "mapped_stream"',
+            'plugin_input = "validated_orders"',
+            1,
+        )
+        config = config.replace(
+            "\n}\n\nsink {",
+            "\n" + quality_plugins + "\n}\n\nsink {",
+            1,
+        )
+    else:
+        transform = "\n".join(["transform {", quality_plugins, "}"])
+        config = config.replace('  Jdbc {', '  Jdbc {\n    plugin_output = "source_orders"', 1)
+        config = config.replace("\nsink {", "\n" + transform + "\nsink {", 1)
+        config = config.replace('  Doris {', '  Doris {\n    plugin_input = "validated_orders"', 1)
     return config.replace(f'table = "{shadow_table}"', 'table = "${table_name}"', 1)
 
 

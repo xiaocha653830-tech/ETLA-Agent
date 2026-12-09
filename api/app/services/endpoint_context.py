@@ -73,3 +73,14 @@ class EndpointContext:
         if table is None:
             return []
         return [str(column.get("name", "")) for column in (table.get("columns") or [])]
+
+    def column_map(self, table_name: str) -> dict[str, dict[str, Any]]:
+        """返回指定表的 ``{列名: 列元数据}`` 字典，供门禁做类型与必填校验。"""
+        table = self.find_table(table_name)
+        if table is None:
+            return {}
+        return {
+            str(column.get("name", "")): column
+            for column in (table.get("columns") or [])
+            if column.get("name")
+        }

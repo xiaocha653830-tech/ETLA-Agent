@@ -117,7 +117,8 @@ _OPERATOR_SYSTEM = """你是 ETL 平台的【算子选择器】。
 输出结构（支持时）：
 {"supported": true, "steps": [
   {"step_id": "唯一短标识", "operator_id": "清单中的完整标识",
-   "role": "source 或 sink", "attributes": {"属性名": "属性值"}, "note": "选择理由或 null"}
+   "role": "source、transform 或 sink", "attributes": {"属性名": "属性值"},
+   "note": "选择理由或 null"}
 ]}"""
 
 
@@ -140,7 +141,10 @@ def build_operator_messages(
     ]
     if clarifications:
         lines.append(f"【用户补充】\n{clarifications}")
-    lines.append("请从受管清单中选择实现该需求所需的算子，按数据流向排列（先 source 后 sink）。")
+    lines.append(
+        "请从受管清单中选择实现该需求所需的算子，按数据流向排列"
+        "（先 source，如有字段映射/类型转换再选 transform，最后 sink）。"
+    )
 
     return [
         Message(role="system", content=system),
@@ -158,9 +162,19 @@ _PLAN_SYSTEM = """你是 ETL 平台的【方案生成器】。
 
 铁律（违反即视为失败）：
 1. 只输出一个 JSON 对象，不要输出解释或 Markdown 代码块。
-2. 字段映射只能使用给定的源端字段与目标端字段，**不要发明字段**。
-3. 源端存在但目标端没有对应列的字段，放进 unmapped_source_fields，不要硬套到别的列上。
-4. 敏感字段（分级 L3 及以上）的映射要保留其分级信息，供审批环节参考。
+2. 字段映射的 source_field 必须来自源端表结构，target_field 必须来自目标端表结构，**严禁虚构字段**。
+3. 源端存在但目标端没有对应列、或无法确定映射关系的字段，放进 unmapped_source_fields
+   并在 warnings 中说明，**不要为了凑齐映射而随意猜测**。
+4. 不允许重复映射，也不允许多个源字段映射到同一个目标字段。
+5. 字段重命名必须在 field_mappings 中明确给出不同的 source_field 与 target_field
+   （如 name -> customer_name）。
+6. 字段转换必须在 transform 中明确填写受控转换类型：
+   - 无转换（含同名映射、纯重命名）：填 null
+   - 类型转换：cast_int、cast_bigint、cast_double、cast_decimal(p,s)、
+     cast_string、cast_boolean、cast_date、cast_timestamp
+   - 字符串处理：trim、upper、lower
+   不要填写自由 SQL 片段；若需求要求超出上述范围的转换，请在 warnings 中明确提示当前暂不支持。
+7. 敏感字段（分级 L3 及以上）的映射要保留其分级信息，供审批环节参考。
 
 输出 JSON 结构：
 {
@@ -170,7 +184,7 @@ _PLAN_SYSTEM = """你是 ETL 平台的【方案生成器】。
   "target_table": "目标表名",
   "field_mappings": [
     {"source_field": "源字段", "target_field": "目标字段",
-     "transform": "转换表达式或 null", "sensitivity_level": "L1~L4 或 null"}
+     "transform": "受控转换类型或 null", "sensitivity_level": "L1~L4 或 null"}
   ],
   "unmapped_source_fields": ["未映射的源字段"],
   "warnings": ["需要人工注意的点"]

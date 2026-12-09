@@ -33,8 +33,18 @@ class OperatorStep(BaseModel):
 
 
 class FieldMapping(BaseModel):
-    source_field: str
-    target_field: str
+    """单条字段映射规则。
+
+    - 同名映射：``source_field == target_field`` 且 ``transform is None``；
+    - 字段重命名：``source_field != target_field`` 且 ``transform is None``；
+    - 字段转换：``transform`` 必须命中受控白名单（如 ``cast_int`` / ``cast_bigint`` /
+      ``cast_double`` / ``cast_decimal(p,s)`` / ``cast_string`` / ``cast_boolean`` /
+      ``cast_date`` / ``cast_timestamp`` / ``trim`` / ``upper`` / ``lower``），
+      绝不直接将任意表达式拼接进 SeaTunnel 配置。
+    """
+
+    source_field: str = Field(min_length=1, max_length=128)
+    target_field: str = Field(min_length=1, max_length=128)
     transform: str | None = Field(default=None, max_length=512)
     # 携带探查阶段定出的敏感级别，供审批环节直接引用（PRD 第 7 章 P06）
     sensitivity_level: str | None = Field(default=None, pattern=r"^L[1-4]$")

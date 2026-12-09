@@ -44,7 +44,10 @@ def test_operator_ids_unique_and_well_formed() -> None:
 
     for op in catalog.list_operators():
         assert op.operator_id.startswith(f"seatunnel.{op.type.value}.")
-        assert op.connector_artifact.startswith("connector-")
+        if op.type is OperatorType.TRANSFORM:
+            assert op.connector_artifact.startswith("seatunnel-transforms-")
+        else:
+            assert op.connector_artifact.startswith("connector-")
         assert op.description.strip()
 
 
@@ -131,7 +134,7 @@ def test_list_operators_endpoint() -> None:
 
 def test_filter_operators_by_type() -> None:
     """按 type 过滤生效，且数量与数据层一致。"""
-    for op_type in (OperatorType.SOURCE, OperatorType.SINK):
+    for op_type in (OperatorType.SOURCE, OperatorType.TRANSFORM, OperatorType.SINK):
         resp = client.get(OPERATORS_URL, params={"type": op_type.value})
         assert resp.status_code == 200
         body = resp.json()
@@ -140,8 +143,9 @@ def test_filter_operators_by_type() -> None:
         assert len(body) == len(catalog.list_operators(op_type))
 
     sources = client.get(OPERATORS_URL, params={"type": "source"}).json()
+    transforms = client.get(OPERATORS_URL, params={"type": "transform"}).json()
     sinks = client.get(OPERATORS_URL, params={"type": "sink"}).json()
-    assert len(sources) + len(sinks) == catalog.OPERATOR_COUNT
+    assert len(sources) + len(transforms) + len(sinks) == catalog.OPERATOR_COUNT
 
 
 def test_list_operators_rejects_unknown_type() -> None:

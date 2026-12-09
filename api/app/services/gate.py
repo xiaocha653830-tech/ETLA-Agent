@@ -28,6 +28,10 @@ from app.registry.catalog import get_operator
 from app.registry.schemas import AttributeType, OperatorDetail
 from app.services.config_renderer import requires_plan_attribute
 from app.services.endpoint_context import EndpointContext
+from app.services.field_mapping import (
+    check_mapping_type_compatibility,
+    validate_field_mappings,
+)
 
 
 class CheckStatus(enum.StrEnum):
@@ -282,12 +286,23 @@ def check_schema_alignment(
       生产环境记 ``failed``（``strict=True``）。没探查就等于没有依据放行。
     """
     name = "Schema 对齐"
+    raw_mappings = plan.get("field_mappings") or []
+    normalized_mappings, mapping_problems = validate_field_mappings(raw_mappings)
+
     if source is None or target is None:
         missing_side = "源端" if source is None else "目标端"
         return CheckResult(
             name,
             CheckStatus.FAILED,
             f"{missing_side}数据源上下文不可用（数据源或探查记录可能已被删除），无法校验字段映射",
+            mapping_problems,
+        )
+    if mapping_problems:
+        return CheckResult(
+            name,
+            CheckStatus.FAILED,
+            f"{len(mapping_problems)} 处字段映射错误",
+            mapping_problems,
         )
     if not source.tables or not target.tables:
         missing_side = "源端" if not source.tables else "目标端"
@@ -307,21 +322,49 @@ def check_schema_alignment(
     source_table = str(plan.get("source_table") or "")
     target_table = str(plan.get("target_table") or "")
 
-    source_fields = source.known_fields(source_table)
+    source_columns = source.column_map(source_table)
+    source_fields = list(source_columns.keys())
     if not source_fields:
         problems.append(f"源表 {source_table or '(未指定)'} 不在探查结果中")
 
-    target_fields = target.known_fields(target_table)
+    target_columns = target.column_map(target_table)
+    target_fields = list(target_columns.keys())
     if not target_fields:
         problems.append(f"目标表 {target_table or '(未指定)'} 不在探查结果中")
 
-    for mapping in plan.get("field_mappings") or []:
-        source_field = str(mapping.get("source_field") or "")
-        target_field = str(mapping.get("target_field") or "")
-        if source_fields and source_field not in source_fields:
+    mapped_targets: set[str] = set()
+    for mapping in normalized_mappings:
+        source_field = mapping.source_field
+        target_field = mapping.target_field
+        source_exists = bool(source_fields) and source_field in source_columns
+        target_exists = bool(target_fields) and target_field in target_columns
+
+        if source_fields and not source_exists:
             problems.append(f"源字段 {source_field} 不存在于表 {source_table}")
-        if target_fields and target_field not in target_fields:
+        if target_fields and not target_exists:
             problems.append(f"目标字段 {target_field} 不存在于表 {target_table}")
+
+        if target_exists:
+            mapped_targets.add(target_field)
+
+        if source_exists and target_exists:
+            src_type = source_columns[source_field].get("type")
+            tgt_type = target_columns[target_field].get("type")
+            type_error = check_mapping_type_compatibility(mapping, src_type, tgt_type)
+            if type_error is not None:
+                problems.append(type_error)
+
+    # 目标表中显式标记为非空/必填且无默认值的列，未映射时必须阻断。
+    if target_columns:
+        for col_name, col_meta in target_columns.items():
+            is_required = (
+                col_meta.get("nullable") is False or col_meta.get("required") is True
+            )
+            has_default = col_meta.get("default") is not None
+            if is_required and not has_default and col_name not in mapped_targets:
+                problems.append(
+                    f"目标表 {target_table} 的必填字段 {col_name} 未在字段映射中配置"
+                )
 
     if problems:
         return CheckResult(name, CheckStatus.FAILED, f"{len(problems)} 处不对齐", problems)
@@ -374,9 +417,61 @@ def check_plan_config_consistency(
                 f"配置的 {role} 块中出现了方案未声明的算子 {operator_name}"
             )
 
+    problems.extend(_check_transform_consistency(plan, parsed))
+
     if problems:
         return CheckResult(name, CheckStatus.FAILED, f"{len(problems)} 处不一致", problems)
     return CheckResult(name, CheckStatus.PASSED, "配置中的算子与方案一致")
+
+
+def _check_transform_consistency(plan: dict[str, Any], parsed: Mapping[str, Any]) -> list[str]:
+    """校验方案中的字段映射/Transform 与配置 ``transform`` 块的一致性。"""
+    problems: list[str] = []
+    mappings, mapping_errors = validate_field_mappings(plan.get("field_mappings"))
+    if mapping_errors:
+        # 映射本身不合法由 Schema 对齐检查详细报告，这里不重复报错
+        return problems
+
+    transform_block = parsed.get("transform", None)
+    actual_transforms = (
+        set(transform_block.keys()) if isinstance(transform_block, Mapping) else set()
+    )
+    needs_transform = any(m.is_rename or m.has_transform for m in mappings)
+    needs_sql = any(m.has_transform for m in mappings)
+
+    if needs_transform and not actual_transforms:
+        problems.append("方案包含字段重命名或转换，但配置中缺少 transform 块")
+        return problems
+
+    if needs_sql and "Sql" not in actual_transforms:
+        problems.append("方案包含字段类型/表达式转换，但配置中未使用 Sql Transform 算子")
+        return problems
+
+    if "FieldMapper" in actual_transforms and mappings:
+        fm_block = transform_block.get("FieldMapper")
+        fm_map = fm_block.get("field_mapper") if isinstance(fm_block, Mapping) else None
+        if not isinstance(fm_map, Mapping):
+            problems.append("配置的 FieldMapper 缺少 field_mapper 映射表")
+        else:
+            expected_map = {m.source_field: m.target_field for m in mappings}
+            actual_map = {str(k): str(v) for k, v in fm_map.items()}
+            if actual_map != expected_map:
+                problems.append("配置的 FieldMapper.field_mapper 与方案中的 field_mappings 不一致")
+
+    if "Sql" in actual_transforms and mappings:
+        sql_block = transform_block.get("Sql")
+        query = str(sql_block.get("query") or "") if isinstance(sql_block, Mapping) else ""
+        if not query.strip():
+            problems.append("配置的 Sql Transform 缺少 query 语句")
+        else:
+            for item in mappings:
+                if item.source_field not in query or item.target_field not in query:
+                    problems.append(
+                        "配置的 Sql Transform 未包含字段映射 "
+                        f"{item.source_field} -> {item.target_field}"
+                    )
+
+    return problems
 
 
 # --------------------------------------------------------------------------
