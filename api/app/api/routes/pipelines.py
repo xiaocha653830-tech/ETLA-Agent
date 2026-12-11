@@ -30,6 +30,7 @@ from app.schemas.pipeline import (
     GenerationStatus,
     RepairAttemptOut,
     ResumeRequest,
+    ToolTraceOut,
 )
 from app.services.endpoint_context import EndpointContext
 from app.services.llm import get_llm_client
@@ -273,6 +274,14 @@ def _build_result(run: PipelineRun, state: dict[str, Any]) -> GenerationResult:
         except ValidationError:
             logger.warning("丢弃一条不合规的修复记录：%s", item)
 
+    raw_tool_trace = state.get("tool_trace") or []
+    tool_trace: list[ToolTraceOut] = []
+    for item in raw_tool_trace:
+        try:
+            tool_trace.append(ToolTraceOut.model_validate(item))
+        except ValidationError:
+            logger.warning("丢弃一条不合规的工具轨迹：%s", item)
+
     return GenerationResult(
         run_id=run.id,
         status=gen_status,
@@ -285,6 +294,7 @@ def _build_result(run: PipelineRun, state: dict[str, Any]) -> GenerationResult:
         gate_report=state.get("gate_report"),
         repair_attempts=int(state.get("repair_attempts") or 0),
         repair_history=repair_history,
+        tool_trace=tool_trace,
     )
 
 

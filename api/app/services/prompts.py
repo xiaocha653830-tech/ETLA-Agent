@@ -61,6 +61,9 @@ _PARSE_SYSTEM = """你是 ETL 数据集成平台的【需求解析器】。
 6. 若用户明确要求使用与已选数据源不同的外部引擎/消息队列（如 Kafka、RabbitMQ、Flink 等）
    或明显超出常规同步范围的能力，不要追问该外部引擎的连接参数或 topic 名称——
    保持 need_clarification 为空，直接交由下游【算子选择器】判断是否支持。
+7. 若初始表清单被截断或需要核对完整字段/类型兼容性/数据库方言约束，
+   优先调用提供的只读探查工具（list_tables、describe_table、check_type_compatibility、
+   query_dialect_skill），不要盲猜；信息充分后再输出最终 JSON 对象。
 
 输出 JSON 结构：
 {

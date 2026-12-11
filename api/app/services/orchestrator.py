@@ -30,6 +30,11 @@ from langgraph.types import interrupt
 from app.core.config import settings
 from app.core.errors import ModelOutputInvalid
 from app.registry.catalog import get_operator
+from app.services.agent_tools import (
+    DEFAULT_MAX_TOOL_CALLS,
+    build_discovery_registry,
+    run_react_json_loop,
+)
 from app.services.config_renderer import render_seatunnel_config
 from app.services.endpoint_context import EndpointContext
 from app.services.field_mapping import parse_transform
@@ -85,11 +90,12 @@ class GenerationState(TypedDict, total=False):
     config: str
     warnings: list[str]
 
-    # P0 自检反思闭环：记录渲染错误、静态门禁报告与历次反思修复轨迹。
+    # P0/P1 自检反思与只读探查闭环轨迹（均保持 JSON 可序列化，兼容 PostgresSaver）。
     render_error: str
     gate_report: dict[str, Any]
     repair_attempts: int
     repair_history: list[dict[str, Any]]
+    tool_trace: list[dict[str, Any]]
 
 
 # --------------------------------------------------------------------------
@@ -203,16 +209,18 @@ def build_generation_graph(
     checkpointer: Any,
     *,
     max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
+    max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
 ):
     """编译状态机。
 
     :param llm: 模型客户端；测试传 :class:`FakeLLMClient`
     :param checkpointer: 断点存储；生产用 ``PostgresSaver``，测试用 ``InMemorySaver``
     :param max_repair_attempts: 确定性门禁未通过时的最大反思修复轮次（默认 2）
+    :param max_tool_calls: 需求探查阶段的只读工具调用上限（默认 6）
     """
 
     def parse_requirement(state: GenerationState) -> dict[str, Any]:
-        """解析需求。
+        """解析需求并按需通过 Tier 1 只读工具主动探查（ReAct 循环）。
 
         **不在这里 interrupt** —— 提问交给独立的 ``ask_clarification`` 节点。
         拆开的原因：节点在 resume 时会整体重新执行，若把 LLM 调用和 interrupt
@@ -221,15 +229,28 @@ def build_generation_graph(
         """
         clarifications = dict(state.get("clarifications") or {})
         warnings = list(state.get("warnings") or [])
+        prior_trace = list(state.get("tool_trace") or [])
 
-        parsed = llm.complete_json(
-            build_parse_messages(
+        source_ctx = EndpointContext(**state["source_meta"])
+        target_ctx = EndpointContext(**state["target_meta"])
+        registry = build_discovery_registry(source_ctx, target_ctx)
+
+        react = run_react_json_loop(
+            llm=llm,
+            initial_messages=build_parse_messages(
                 requirement=state["requirement"],
                 source_context=state["source_context"],
                 target_context=state["target_context"],
                 clarifications=clarifications,
-            )
+            ),
+            registry=registry,
+            max_tool_calls=max_tool_calls,
         )
+        parsed = react.parsed
+        if react.exhausted:
+            warnings.append(
+                f"主动探查只读工具调用已达上限（{max_tool_calls} 次），已基于已获取信息收敛。"
+            )
         questions = _normalize_questions(parsed.get("need_clarification"))
 
         if questions and len(clarifications) >= MAX_CLARIFICATION_PARAMS:
@@ -244,6 +265,7 @@ def build_generation_graph(
             "clarifications": clarifications,
             "pending_questions": questions,
             "warnings": warnings,
+            "tool_trace": prior_trace + react.tool_trace,
         }
 
     def ask_clarification(state: GenerationState) -> dict[str, Any]:
@@ -632,4 +654,5 @@ def build_initial_state(
         "render_error": "",
         "repair_attempts": 0,
         "repair_history": [],
+        "tool_trace": [],
     }

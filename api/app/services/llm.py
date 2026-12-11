@@ -25,13 +25,65 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class ToolDefinition:
+    """供大模型自主选择调用的只读工具描述（OpenAI function-calling 契约）。"""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """模型发出的一次工具调用请求。"""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LLMToolResponse:
+    """带工具调用能力的模型响应。
+
+    ``tool_calls`` 非空表示模型决定继续调工具；为空表示模型已收敛到最终文本输出。
+    """
+
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
+@dataclass(frozen=True)
 class Message:
-    role: str  # system | user | assistant
+    role: str  # system | user | assistant | tool
     content: str
+    tool_call_id: str | None = None
+    name: str | None = None
+    tool_calls: tuple[dict[str, Any], ...] | None = None
+
+    def to_openai_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"role": self.role, "content": self.content}
+        if self.tool_call_id is not None:
+            payload["tool_call_id"] = self.tool_call_id
+        if self.name is not None:
+            payload["name"] = self.name
+        if self.tool_calls:
+            payload["tool_calls"] = list(self.tool_calls)
+        return payload
 
 
 class LLMClient(Protocol):
-    """模型客户端协议。业务侧只依赖这两个方法。"""
+    """模型客户端协议。业务侧只依赖这三个方法。"""
 
     def complete(self, messages: Sequence[Message], *, temperature: float = 0.0) -> str:
         """返回模型的自由文本输出。"""
@@ -41,6 +93,16 @@ class LLMClient(Protocol):
         self, messages: Sequence[Message], *, temperature: float = 0.0
     ) -> dict[str, Any]:
         """返回解析后的 JSON 对象。"""
+        ...
+
+    def complete_with_tools(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        temperature: float = 0.0,
+    ) -> LLMToolResponse:
+        """允许模型按需发出只读工具调用（ReAct 循环核心接口）。"""
         ...
 
 
@@ -98,24 +160,37 @@ class DeepSeekClient:
         self._model = model
 
     def _payload(
-        self, messages: Sequence[Message], temperature: float, *, json_mode: bool
+        self,
+        messages: Sequence[Message],
+        temperature: float,
+        *,
+        json_mode: bool,
+        tools: Sequence[ToolDefinition] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self._model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": [m.to_openai_dict() for m in messages],
             "temperature": temperature,
         }
         if json_mode:
             # 服务端仍会再次解析和校验；JSON mode 只是降低模型输出自由文本的概率。
             body["response_format"] = {"type": "json_object"}
+        if tools:
+            body["tools"] = [tool.to_openai_dict() for tool in tools]
+            body["tool_choice"] = "auto"
         return body
 
-    def _call(
-        self, messages: Sequence[Message], temperature: float, *, json_mode: bool
-    ) -> str:
+    def _create_completion(
+        self,
+        messages: Sequence[Message],
+        temperature: float,
+        *,
+        json_mode: bool,
+        tools: Sequence[ToolDefinition] | None = None,
+    ) -> Any:
         try:
-            response = self._client.chat.completions.create(
-                **self._payload(messages, temperature, json_mode=json_mode)
+            return self._client.chat.completions.create(
+                **self._payload(messages, temperature, json_mode=json_mode, tools=tools)
             )
         except Exception as exc:  # noqa: BLE001 —— SDK 异常层次多，按类型名分流
             name = exc.__class__.__name__
@@ -123,6 +198,11 @@ class DeepSeekClient:
             if "Timeout" in name:
                 raise ModelTimeout(f"模型调用超时（{name}）") from exc
             raise ModelUnavailable(f"模型调用失败（{name}）") from exc
+
+    def _call(
+        self, messages: Sequence[Message], temperature: float, *, json_mode: bool
+    ) -> str:
+        response = self._create_completion(messages, temperature, json_mode=json_mode)
         return response.choices[0].message.content or ""
 
     def complete(self, messages: Sequence[Message], *, temperature: float = 0.0) -> str:
@@ -132,6 +212,39 @@ class DeepSeekClient:
         self, messages: Sequence[Message], *, temperature: float = 0.0
     ) -> dict[str, Any]:
         return extract_json(self._call(messages, temperature, json_mode=True))
+
+    def complete_with_tools(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        temperature: float = 0.0,
+    ) -> LLMToolResponse:
+        response = self._create_completion(
+            messages, temperature, json_mode=False, tools=tools
+        )
+        msg = response.choices[0].message
+        raw_calls = getattr(msg, "tool_calls", None) or []
+        parsed_calls: list[ToolCall] = []
+        for idx, item in enumerate(raw_calls, start=1):
+            fn = getattr(item, "function", None)
+            if fn is None:
+                continue
+            call_id = str(getattr(item, "id", None) or f"call_{idx}")
+            fn_name = str(getattr(fn, "name", "") or "").strip()
+            raw_args = getattr(fn, "arguments", "") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                if not isinstance(args, dict):
+                    args = {"_parse_error": "工具参数必须是 JSON 对象"}
+            except json.JSONDecodeError:
+                args = {"_parse_error": f"工具参数不是合法 JSON：{str(raw_args)[:200]}"}
+            if fn_name:
+                parsed_calls.append(ToolCall(id=call_id, name=fn_name, arguments=args))
+        return LLMToolResponse(
+            content=msg.content or "",
+            tool_calls=tuple(parsed_calls),
+        )
 
 
 # --------------------------------------------------------------------------
@@ -143,23 +256,42 @@ class FakeLLMClient:
     """确定性替身。
 
     按构造时给定的脚本**顺序回放**响应，使多步状态机的每一步都能被精确断言。
+    脚本元素可以是 ``str``（文本/JSON 响应）或 :class:`LLMToolResponse`（含模拟 ``tool_calls``）。
     脚本耗尽即报错，而不是悄悄返回空对象 —— 让「少写了一段脚本」立刻暴露。
     """
 
-    def __init__(self, responses: Sequence[str] | None = None) -> None:
-        self._responses = list(responses or [])
+    def __init__(self, responses: Sequence[str | LLMToolResponse] | None = None) -> None:
+        self._responses: list[str | LLMToolResponse] = list(responses or [])
         self.calls: list[list[Message]] = []
 
-    def complete(self, messages: Sequence[Message], *, temperature: float = 0.0) -> str:
+    def _pop(self, messages: Sequence[Message]) -> str | LLMToolResponse:
         self.calls.append(list(messages))
         if not self._responses:
             raise ModelUnavailable("FakeLLMClient 脚本已耗尽：请为每一步提供预置响应")
         return self._responses.pop(0)
 
+    def complete(self, messages: Sequence[Message], *, temperature: float = 0.0) -> str:
+        item = self._pop(messages)
+        if isinstance(item, LLMToolResponse):
+            return item.content
+        return item
+
     def complete_json(
         self, messages: Sequence[Message], *, temperature: float = 0.0
     ) -> dict[str, Any]:
         return extract_json(self.complete(messages, temperature=temperature))
+
+    def complete_with_tools(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[ToolDefinition],
+        *,
+        temperature: float = 0.0,
+    ) -> LLMToolResponse:
+        item = self._pop(messages)
+        if isinstance(item, LLMToolResponse):
+            return item
+        return LLMToolResponse(content=item, tool_calls=())
 
 
 # --------------------------------------------------------------------------
