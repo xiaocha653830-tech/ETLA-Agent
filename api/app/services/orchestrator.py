@@ -28,15 +28,18 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.core.config import settings
+from app.core.errors import ModelOutputInvalid
 from app.registry.catalog import get_operator
 from app.services.config_renderer import render_seatunnel_config
 from app.services.endpoint_context import EndpointContext
 from app.services.field_mapping import parse_transform
+from app.services.gate import CheckStatus, run_gate
 from app.services.llm import LLMClient
 from app.services.prompts import (
     build_operator_messages,
     build_parse_messages,
     build_plan_messages,
+    build_repair_messages,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,9 @@ logger = logging.getLogger(__name__)
 # 用「已收集的补充参数个数」而非循环计数——节点在 resume 时会重新执行，
 # 局部计数器会被重置，只有 state 里的数据是跨断点可靠的。
 MAX_CLARIFICATION_PARAMS = 10
+
+# 门禁自检与反思修复上限：避免模型陷入无效重试死循环，控制延迟与 Token 成本。
+MAX_REPAIR_ATTEMPTS = 2
 
 
 class GenerationState(TypedDict, total=False):
@@ -78,6 +84,12 @@ class GenerationState(TypedDict, total=False):
     plan: dict[str, Any]
     config: str
     warnings: list[str]
+
+    # P0 自检反思闭环：记录渲染错误、静态门禁报告与历次反思修复轨迹。
+    render_error: str
+    gate_report: dict[str, Any]
+    repair_attempts: int
+    repair_history: list[dict[str, Any]]
 
 
 # --------------------------------------------------------------------------
@@ -186,11 +198,17 @@ _LEVELS = frozenset({"L1", "L2", "L3", "L4"})
 # --------------------------------------------------------------------------
 
 
-def build_generation_graph(llm: LLMClient, checkpointer: Any):
+def build_generation_graph(
+    llm: LLMClient,
+    checkpointer: Any,
+    *,
+    max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
+):
     """编译状态机。
 
     :param llm: 模型客户端；测试传 :class:`FakeLLMClient`
     :param checkpointer: 断点存储；生产用 ``PostgresSaver``，测试用 ``InMemorySaver``
+    :param max_repair_attempts: 确定性门禁未通过时的最大反思修复轮次（默认 2）
     """
 
     def parse_requirement(state: GenerationState) -> dict[str, Any]:
@@ -329,20 +347,164 @@ def build_generation_graph(llm: LLMClient, checkpointer: Any):
         return {"plan": plan, "warnings": warnings}
 
     def generate_config(state: GenerationState) -> dict[str, Any]:
-        """渲染 SeaTunnel 配置候选（FR-13）。"""
-        config = render_seatunnel_config(
-            plan=state["plan"],
-            source=EndpointContext(**state["source_meta"]),
-            target=EndpointContext(**state["target_meta"]),
-            run_id=state["run_id"],
+        """渲染 SeaTunnel 配置候选（FR-13）。
+
+        若因方案字段映射/算子问题导致渲染失败，先捕获为 ``render_error``，
+        交由下游 ``verify_plan_and_config`` 触发反思修复；若耗尽修复上限后仍无法渲染，
+        由校验节点抛出 ``ModelOutputInvalid`` 收敛整次生成为失败。
+        """
+        try:
+            config = render_seatunnel_config(
+                plan=state["plan"],
+                source=EndpointContext(**state["source_meta"]),
+                target=EndpointContext(**state["target_meta"]),
+                run_id=state["run_id"],
+            )
+            return {"config": config, "render_error": ""}
+        except ModelOutputInvalid as exc:
+            logger.info("配置渲染失败，等待门禁自检反思修复：%s", exc.message)
+            return {"config": "", "render_error": exc.message}
+
+    def verify_plan_and_config(state: GenerationState) -> dict[str, Any]:
+        """确定性静态门禁 Dry-Run（M5 复用）。
+
+        绝不让 LLM 充当裁判：始终由 ``gate.run_gate`` 给出确定性结论，
+        LLM 只消费失败明细做局部修正。
+        """
+        source = EndpointContext(**state["source_meta"])
+        target = EndpointContext(**state["target_meta"])
+        plan = state["plan"]
+        config_text = state.get("config") or ""
+        render_error = state.get("render_error") or ""
+
+        report = run_gate(
+            plan=plan,
+            config=config_text,
+            source=source,
+            target=target,
+            strict=False,
         )
-        return {"config": config}
+        report_dict = report.to_dict()
+
+        if render_error:
+            report_dict["checks"].insert(
+                0,
+                {
+                    "name": "配置渲染",
+                    "status": CheckStatus.FAILED.value,
+                    "message": render_error,
+                    "details": [render_error],
+                },
+            )
+            report_dict["passed"] = False
+            report_dict["summary"]["failed"] = int(report_dict["summary"]["failed"]) + 1
+
+        attempts = int(state.get("repair_attempts") or 0)
+        warnings = list(state.get("warnings") or [])
+
+        if not report_dict["passed"] and attempts >= max_repair_attempts:
+            if render_error:
+                # 兜底硬约束：Plan 虽产出但 Config 最终仍无法渲染，整次 Generate 必须算失败。
+                raise ModelOutputInvalid(render_error)
+            failed_names = "、".join(
+                str(item.get("name") or "")
+                for item in report_dict["checks"]
+                if item.get("status") == CheckStatus.FAILED.value
+            )
+            if max_repair_attempts > 0:
+                warnings.append(
+                    f"自动门禁自检修复已达上限（{max_repair_attempts} 轮），"
+                    f"以下检查仍未通过，请人工复核：{failed_names}"
+                )
+
+        return {"gate_report": report_dict, "warnings": warnings}
+
+    def reflect_and_repair(state: GenerationState) -> dict[str, Any]:
+        """反思并局部修复未通过门禁的方案（P0 Reflection Loop）。"""
+        attempt = int(state.get("repair_attempts") or 0) + 1
+        gate_report = state.get("gate_report") or {}
+        failed_checks = [
+            {
+                "name": item.get("name"),
+                "message": item.get("message"),
+                "details": item.get("details") or [],
+            }
+            for item in (gate_report.get("checks") or [])
+            if item.get("status") == CheckStatus.FAILED.value
+        ]
+
+        plan = dict(state["plan"])
+        response = llm.complete_json(
+            build_repair_messages(
+                requirement=state["requirement"],
+                plan=plan,
+                failed_checks=failed_checks,
+                source_context=state["source_context"],
+                target_context=state["target_context"],
+                attempt=attempt,
+            )
+        )
+
+        warnings = list(state.get("warnings") or [])
+        repair_summary = str(response.get("repair_summary") or "").strip()[:300]
+
+        # 1) 算子链修复：同样受 M4 注册表硬边界保护，禁止通过修复循环引入未注册算子。
+        if "steps" in response:
+            candidate_steps = _normalize_steps(response.get("steps"))
+            unknown = [
+                step["operator_id"]
+                for step in candidate_steps
+                if get_operator(step["operator_id"]) is None
+            ]
+            if candidate_steps and not unknown:
+                plan["steps"] = candidate_steps
+            elif unknown:
+                logger.warning("反思修复包含未注册算子，已拦截：%s", unknown)
+                joined = "、".join(unknown)
+                warnings.append(f"第 {attempt} 轮自动修复包含未注册算子（{joined}），已拦截")
+
+        # 2) 表名与字段映射修复：保持数据源绑定与 quality_rules=[] 不可被模型篡改。
+        if isinstance(response.get("source_table"), str) and response["source_table"].strip():
+            plan["source_table"] = response["source_table"].strip()
+        if isinstance(response.get("target_table"), str) and response["target_table"].strip():
+            plan["target_table"] = response["target_table"].strip()
+        if "field_mappings" in response:
+            plan["field_mappings"] = _normalize_mappings(response.get("field_mappings"))
+
+        plan["source_datasource_id"] = state["source_datasource_id"]
+        plan["target_datasource_id"] = state["target_datasource_id"]
+        plan["quality_rules"] = []
+
+        history = list(state.get("repair_history") or [])
+        history.append(
+            {
+                "attempt": attempt,
+                "failed_checks": failed_checks,
+                "repair_summary": repair_summary,
+            }
+        )
+
+        return {
+            "plan": plan,
+            "steps": plan.get("steps") or [],
+            "repair_attempts": attempt,
+            "repair_history": history,
+            "warnings": warnings,
+        }
 
     def route_after_parse(state: GenerationState) -> str:
         return "clarify" if state.get("pending_questions") else "match"
 
     def route_after_match(state: GenerationState) -> str:
         return "continue" if state.get("supported") else "stop"
+
+    def route_after_verify(state: GenerationState) -> str:
+        report = state.get("gate_report") or {}
+        if report.get("passed"):
+            return "done"
+        if int(state.get("repair_attempts") or 0) < max_repair_attempts:
+            return "repair"
+        return "done"
 
     graph = StateGraph(GenerationState)
     # 节点只返回增量字段，由 LangGraph 合并进共享状态并交给 checkpointer 持久化。
@@ -351,6 +513,8 @@ def build_generation_graph(llm: LLMClient, checkpointer: Any):
     graph.add_node("match_operators", match_operators)
     graph.add_node("generate_plan", generate_plan)
     graph.add_node("generate_config", generate_config)
+    graph.add_node("verify_plan_and_config", verify_plan_and_config)
+    graph.add_node("reflect_and_repair", reflect_and_repair)
 
     graph.add_edge(START, "parse_requirement")
     graph.add_conditional_edges(
@@ -366,7 +530,13 @@ def build_generation_graph(llm: LLMClient, checkpointer: Any):
         {"continue": "generate_plan", "stop": END},
     )
     graph.add_edge("generate_plan", "generate_config")
-    graph.add_edge("generate_config", END)
+    graph.add_edge("generate_config", "verify_plan_and_config")
+    graph.add_conditional_edges(
+        "verify_plan_and_config",
+        route_after_verify,
+        {"repair": "reflect_and_repair", "done": END},
+    )
+    graph.add_edge("reflect_and_repair", "generate_config")
 
     return graph.compile(checkpointer=checkpointer)
 
@@ -459,4 +629,7 @@ def build_initial_state(
         "clarifications": {},
         "warnings": [],
         "supported": True,
+        "render_error": "",
+        "repair_attempts": 0,
+        "repair_history": [],
     }

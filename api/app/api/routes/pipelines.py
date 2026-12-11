@@ -28,6 +28,7 @@ from app.schemas.pipeline import (
     GenerateRequest,
     GenerationResult,
     GenerationStatus,
+    RepairAttemptOut,
     ResumeRequest,
 )
 from app.services.endpoint_context import EndpointContext
@@ -264,6 +265,14 @@ def _build_result(run: PipelineRun, state: dict[str, Any]) -> GenerationResult:
         gen_status = GenerationStatus.FAILED
 
     config_text = state.get("config")
+    raw_repair_history = state.get("repair_history") or []
+    repair_history: list[RepairAttemptOut] = []
+    for item in raw_repair_history:
+        try:
+            repair_history.append(RepairAttemptOut.model_validate(item))
+        except ValidationError:
+            logger.warning("丢弃一条不合规的修复记录：%s", item)
+
     return GenerationResult(
         run_id=run.id,
         status=gen_status,
@@ -273,6 +282,9 @@ def _build_result(run: PipelineRun, state: dict[str, Any]) -> GenerationResult:
         questions=questions,
         warnings=[str(item) for item in (state.get("warnings") or [])],
         unsupported_reason=(state.get("unsupported_reason") or None),
+        gate_report=state.get("gate_report"),
+        repair_attempts=int(state.get("repair_attempts") or 0),
+        repair_history=repair_history,
     )
 
 

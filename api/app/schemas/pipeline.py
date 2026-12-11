@@ -156,6 +156,14 @@ class ResumeRequest(BaseModel):
     answers: dict[str, Any] = Field(default_factory=dict)
 
 
+class RepairAttemptOut(BaseModel):
+    """单轮门禁自检与反思修复记录（P0 Reflection Loop）。"""
+
+    attempt: int
+    failed_checks: list[dict[str, Any]] = Field(default_factory=list)
+    repair_summary: str = ""
+
+
 class GenerationResult(BaseModel):
     """生成结果 —— 三种状态共用同一响应体，前端按 ``status`` 分支。"""
 
@@ -172,6 +180,10 @@ class GenerationResult(BaseModel):
     # FR-14：受管算子无法实现时的具体原因，前端据此提示「不支持」而非「失败」
     unsupported_reason: str | None = None
     error: str | None = None
+    # P0 自检反思闭环观测信息（可选，兼容既有契约）
+    gate_report: dict[str, Any] | None = None
+    repair_attempts: int = 0
+    repair_history: list[RepairAttemptOut] = Field(default_factory=list)
 
 
 class PipelineRunOut(BaseModel):

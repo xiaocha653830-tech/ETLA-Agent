@@ -50,6 +50,7 @@ MATCH_OK = json.dumps(
                 "role": "source",
                 "attributes": {
                     "url": "jdbc:mysql://db:3306/demo",
+                    "driver": "com.mysql.cj.jdbc.Driver",
                     "query": "SELECT order_id FROM orders",
                 },
             },

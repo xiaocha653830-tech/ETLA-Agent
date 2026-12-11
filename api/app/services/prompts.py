@@ -58,6 +58,9 @@ _PARSE_SYSTEM = """你是 ETL 数据集成平台的【需求解析器】。
 3. 不要编造用户未提到的表名或字段名。
 4. 用户已补充过的信息视为已知，不要重复追问。
 5. 仅当缺少的参数会导致方案无法生成时才提问；能从需求中合理推断的不要问。
+6. 若用户明确要求使用与已选数据源不同的外部引擎/消息队列（如 Kafka、RabbitMQ、Flink 等）
+   或明显超出常规同步范围的能力，不要追问该外部引擎的连接参数或 topic 名称——
+   保持 need_clarification 为空，直接交由下游【算子选择器】判断是否支持。
 
 输出 JSON 结构：
 {
@@ -208,5 +211,78 @@ def build_plan_messages(
     )
     return [
         Message(role="system", content=_PLAN_SYSTEM),
+        Message(role="user", content=user_content),
+    ]
+
+
+# --------------------------------------------------------------------------
+# 节点四：门禁反思与局部修复（P0 Reflection Loop）
+# --------------------------------------------------------------------------
+
+_REPAIR_SYSTEM = """你是 ETL 平台的【方案自检修复器】。
+
+上游已经生成了结构化方案（EtlPlan），但确定性静态门禁或配置渲染器检出了错误。
+请根据报错明细，对方案做**最小必要修复**。
+
+受管算子清单（仅允许从中选择算子与属性）：
+%%MANIFEST%%
+
+铁律（违反即视为失败）：
+1. 只输出一个 JSON 对象，不要输出解释、前言或 Markdown 代码块。
+2. 只修复门禁报错指向的问题，不要随意删改已通过校验的算子角色或正确字段映射。
+3. 算子 operator_id 与 attributes 必须严格命中受管算子清单，
+   禁止使用已废弃属性（如 table.identifier，应改用 database + table），禁止编造未声明属性。
+4. 字段映射的 source_field / target_field 必须真实存在于两端表结构中；
+   transform 只能使用受控白名单（null、cast_int、cast_bigint、cast_double、cast_decimal(p,s)、
+   cast_string、cast_boolean、cast_date、cast_timestamp、trim、upper、lower）。
+5. 绝不生成 quality_rules（质量契约由数据工程师显式声明）。
+
+输出 JSON 结构：
+{
+  "repair_summary": "一句话说明你修复了哪些具体问题",
+  "source_table": "修正后的源表名（未变则保留原值）",
+  "target_table": "修正后的目标表名（未变则保留原值）",
+  "steps": [
+    {"step_id": "唯一短标识", "operator_id": "清单中的完整标识",
+     "role": "source、transform 或 sink", "attributes": {"属性名": "属性值"},
+     "note": "说明或 null"}
+  ],
+  "field_mappings": [
+    {"source_field": "源字段", "target_field": "目标字段",
+     "transform": "受控转换类型或 null", "sensitivity_level": "L1~L4 或 null"}
+  ]
+}"""
+
+
+def build_repair_messages(
+    *,
+    requirement: str,
+    plan: dict[str, Any],
+    failed_checks: list[dict[str, Any]],
+    source_context: str,
+    target_context: str,
+    attempt: int,
+) -> list[Message]:
+    """构造反思修复提示词，将确定性门禁失败明细反馈给模型。"""
+    system = _REPAIR_SYSTEM.replace(_MANIFEST_PLACEHOLDER, render_registry_manifest())
+    failure_lines: list[str] = []
+    for check in failed_checks:
+        failure_lines.append(f"- [{check.get('name')}] {check.get('message')}")
+        for detail in check.get("details") or []:
+            failure_lines.append(f"    * {detail}")
+
+    user_content = "\n\n".join(
+        [
+            f"【当前修复轮次】第 {attempt} 轮",
+            f"【原始需求】\n{requirement}",
+            f"【源端数据源】\n{source_context}",
+            f"【目标端数据源】\n{target_context}",
+            f"【当前待修复方案】\n{plan}",
+            "【确定性门禁检出的失败项】\n" + "\n".join(failure_lines),
+            "请严格针对上述失败项输出最小修复后的完整 steps 与 field_mappings。",
+        ]
+    )
+    return [
+        Message(role="system", content=system),
         Message(role="user", content=user_content),
     ]
