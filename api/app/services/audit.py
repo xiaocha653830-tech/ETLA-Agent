@@ -89,6 +89,8 @@ EVENT_EXECUTION_CANCELLED = "execution.cancelled"
 EVENT_EXECUTION_QUALITY_REPORT = "execution.quality_report"
 EVENT_ROLLBACK_EXECUTED = "rollback.executed"
 EVENT_ROLLBACK_SKIPPED = "rollback.skipped"
+EVENT_ANALYSIS_EXECUTED = "analysis.executed"
+EVENT_ANALYSIS_BLOCKED = "analysis.blocked"
 
 # 终态事件按状态拼出：``execution.succeeded`` / ``execution.failed`` / ``execution.cancelled``。
 # 不为三种终态各写一个常量，是因为它们本来就是「同一个动作的不同结局」。
