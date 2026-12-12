@@ -17,7 +17,10 @@ from app.core.errors import ResourceNotFound
 from app.models.execution import ExecutionRun, ExecutionRunStatus
 from app.models.identity import Membership, User, UserRole
 from app.schemas.execution import ExecutionRunOut, RollbackResultOut
+from app.schemas.recovery import ApplyRecoveryOut, DiagnosisOut
 from app.services.execution import request_cancel
+from app.services.llm import get_llm_client
+from app.services.recovery_agent import apply_recovery_proposal, diagnose_run
 from app.services.rollback import rollback_run
 
 router = APIRouter(prefix="/runs", tags=["runs"])
@@ -86,3 +89,48 @@ def rollback(
     ensure_role(membership, UserRole.OPERATOR)
 
     return rollback_run(db, run=run, actor=str(user.id))
+
+
+@router.post("/{run_id}/diagnose", response_model=DiagnosisOut)
+def diagnose(run_id: uuid.UUID, user: CurrentUser, db: DbSession) -> DiagnosisOut:
+    """AI 故障诊断（v2.0 P2）：只读地归因并产出可审查的恢复提案。
+
+    工程师与操作员都可触发——诊断没有副作用，结论只是一条运行事件。
+    """
+    run, membership = _authorized_run(db, run_id, user)
+    ensure_role(membership, UserRole.MAKER, UserRole.OPERATOR)
+
+    result = diagnose_run(db, run=run, llm=get_llm_client(), actor=str(user.id))
+    return DiagnosisOut(
+        proposal_id=result.proposal_id,
+        run_id=result.run_id,
+        proposal=result.proposal,
+        patch_gate_report=result.patch_gate_report,
+        tool_trace=result.tool_trace,
+        warnings=result.warnings,
+    )
+
+
+@router.post(
+    "/{run_id}/recovery-proposals/{proposal_id}/apply", response_model=ApplyRecoveryOut
+)
+def apply_proposal(
+    run_id: uuid.UUID, proposal_id: uuid.UUID, user: CurrentUser, db: DbSession
+) -> ApplyRecoveryOut:
+    """采纳修复提案：生成新的草稿版本，仍须重走冻结与双维审批。
+
+    只允许工程师（MAKER）：生成草稿等于修改 Pipeline 内容，
+    PRD 第 2 章明确操作员「不可修改 Pipeline 内容」。
+    """
+    run, membership = _authorized_run(db, run_id, user)
+    ensure_role(membership, UserRole.MAKER)
+
+    result = apply_recovery_proposal(db, run=run, proposal_id=proposal_id, user_id=user.id)
+    return ApplyRecoveryOut(
+        proposal_id=result.proposal_id,
+        version_id=result.version_id,
+        version_no=result.version_no,
+        parent_version_id=result.parent_version_id,
+        gate_report=result.gate_report,
+        already_applied=result.already_applied,
+    )
