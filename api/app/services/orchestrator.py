@@ -46,6 +46,12 @@ from app.services.prompts import (
     build_plan_messages,
     build_repair_messages,
 )
+from app.services.semantic import (
+    MappingCandidateRetriever,
+    MetadataScope,
+    SemanticOverlay,
+    merge_profile_with_overlay,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +216,11 @@ def build_generation_graph(
     *,
     max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
+    semantic_retriever: MappingCandidateRetriever | None = None,
+    source_overlay: SemanticOverlay | None = None,
+    target_overlay: SemanticOverlay | None = None,
+    tenant_id: str = "default",
+    project_id: str = "default",
 ):
     """编译状态机。
 
@@ -217,6 +228,7 @@ def build_generation_graph(
     :param checkpointer: 断点存储；生产用 ``PostgresSaver``，测试用 ``InMemorySaver``
     :param max_repair_attempts: 确定性门禁未通过时的最大反思修复轮次（默认 2）
     :param max_tool_calls: 需求探查阶段的只读工具调用上限（默认 6）
+    :param semantic_retriever: 可选四信号语义映射检索器（ETLA P3，未注入或故障时自动降级）
     """
 
     def parse_requirement(state: GenerationState) -> dict[str, Any]:
@@ -321,17 +333,60 @@ def build_generation_graph(
         return {"supported": True, "steps": steps, "unsupported_reason": ""}
 
     def generate_plan(state: GenerationState) -> dict[str, Any]:
-        """生成结构化方案（FR-12）。"""
+        """生成结构化方案（FR-12）；若装配了语义检索器，先注入四信号映射候选矩阵。"""
+        parsed = state.get("parsed") or {}
+        warnings = list(state.get("warnings") or [])
+        mapping_candidates_text = ""
+
+        if semantic_retriever is not None:
+            src_ctx = EndpointContext(**state["source_meta"])
+            tgt_ctx = EndpointContext(**state["target_meta"])
+            src_tbl = str(parsed.get("source_table") or "")
+            tgt_tbl = str(parsed.get("target_table") or "")
+            src_table_meta = src_ctx.find_table(src_tbl)
+            tgt_table_meta = tgt_ctx.find_table(tgt_tbl)
+            if src_table_meta is not None and tgt_table_meta is not None:
+                src_scope = MetadataScope(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    datasource_id=src_ctx.datasource_id,
+                    profile_id=src_ctx.profile_id or "latest",
+                    engine=src_ctx.type,
+                )
+                tgt_scope = MetadataScope(
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    datasource_id=tgt_ctx.datasource_id,
+                    profile_id=tgt_ctx.profile_id or "latest",
+                    engine=tgt_ctx.type,
+                )
+                src_docs = merge_profile_with_overlay(
+                    scope=src_scope, tables=[src_table_meta], overlay=source_overlay
+                ).docs
+                tgt_docs = merge_profile_with_overlay(
+                    scope=tgt_scope, tables=[tgt_table_meta], overlay=target_overlay
+                ).docs
+                matrix = semantic_retriever.retrieve(
+                    source_docs=src_docs,
+                    target_docs=tgt_docs,
+                    target_scope=tgt_scope,
+                    source_table=src_tbl,
+                    target_table=tgt_tbl,
+                )
+                mapping_candidates_text = matrix.to_prompt_text()
+                if matrix.degraded and matrix.degraded_reason:
+                    warnings.append(matrix.degraded_reason)
+
         response = llm.complete_json(
             build_plan_messages(
-                parsed=state.get("parsed") or {},
+                parsed=parsed,
                 steps=state.get("steps") or [],
                 source_context=state["source_context"],
                 target_context=state["target_context"],
+                mapping_candidates=mapping_candidates_text,
             )
         )
 
-        warnings = list(state.get("warnings") or [])
         unmapped = response.get("unmapped_source_fields") or []
         if unmapped:
             joined = "、".join(str(item) for item in unmapped)

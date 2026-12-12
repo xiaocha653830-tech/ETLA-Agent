@@ -203,18 +203,19 @@ def build_plan_messages(
     steps: list[dict[str, Any]],
     source_context: str,
     target_context: str,
+    mapping_candidates: str = "",
 ) -> list[Message]:
-    user_content = "\n\n".join(
-        [
-            f"【源端数据源】\n{source_context}",
-            f"【目标端数据源】\n{target_context}",
-            f"【已解析的需求】\n{parsed}",
-            f"【已确定的算子链】\n{steps}",
-        ]
-    )
+    blocks = [
+        f"【源端数据源】\n{source_context}",
+        f"【目标端数据源】\n{target_context}",
+        f"【已解析的需求】\n{parsed}",
+        f"【已确定的算子链】\n{steps}",
+    ]
+    if mapping_candidates.strip():
+        blocks.append(mapping_candidates.strip())
     return [
         Message(role="system", content=_PLAN_SYSTEM),
-        Message(role="user", content=user_content),
+        Message(role="user", content="\n\n".join(blocks)),
     ]
 
 
