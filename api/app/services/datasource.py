@@ -200,6 +200,7 @@ class ColumnProfile:
     category: str
     matched_by: str
     samples: list[str]  # 已脱敏
+    comment: str | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +239,11 @@ class ProfileResult:
                             "category": column.category,
                             "matched_by": column.matched_by,
                             "samples": column.samples,
+                            **(
+                                {"comment": column.comment}
+                                if column.comment
+                                else {}
+                            ),
                         }
                         for column in table.columns
                     ],
@@ -270,6 +276,8 @@ def _profile_column(
     name = str(column.get("name", ""))
     raw_samples = source.sample_values(table, name, sample_size)
     assessment = assess_column(name, raw_samples)
+    raw_comment = column.get("comment")
+    comment = str(raw_comment).strip()[:500] if raw_comment else None
     return ColumnProfile(
         name=name,
         type=str(column.get("type", "")),
@@ -279,6 +287,7 @@ def _profile_column(
         matched_by=assessment.matched_by,
         # 脱敏在这里发生 —— 原始值不离开本函数
         samples=[mask_value(value, assessment.level) for value in raw_samples],
+        comment=comment,
     )
 
 

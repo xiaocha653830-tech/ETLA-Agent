@@ -119,6 +119,16 @@ class Settings(BaseSettings):
     audit_verify_batch_size: int = 500
     audit_verify_max_failures: int = 50
 
+    # ---- ETLA 语义知识库与智能分析（默认关闭/受限，不依赖外部集群即可离线运行）----
+    semantic_knowledge_enabled: bool = False
+    qdrant_url: str = "http://127.0.0.1:6333"
+    es_url: str = "http://127.0.0.1:9200"
+    embedding_model: str = "bge-m3"
+    embedding_dim: int = 1024
+    semantic_timeout_seconds: float = 2.0
+    analysis_max_rows: int = 500
+    analysis_timeout_seconds: int = 15
+
     # 链破损时是否硬阻断「授权类动作」（Commit / 回滚）。这两种动作一个签发票据、
     # 一个删数据，都必须以可信的证据链为前提；只读接口与普通写不受影响。
     audit_breach_blocks_authorization: bool = True
