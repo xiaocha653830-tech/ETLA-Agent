@@ -1,5 +1,5 @@
 import { query, request } from './client'
-import type { User, Project, Member, Role, Datasource, Profile, Generation, VersionSummary, Version, VersionDiff, QualityRule, PreparationSummary, Preparation, Run, RollbackResult, Operator, OperatorDetail, AuditRecordPage, AuditVerification } from '../types'
+import type { User, Project, Member, Role, Datasource, Profile, Generation, VersionSummary, Version, VersionDiff, QualityRule, PreparationSummary, Preparation, Run, RollbackResult, DiagnosisResult, ApplyRecoveryResult, Operator, OperatorDetail, AuditRecordPage, AuditVerification } from '../types'
 
 const id = encodeURIComponent
 const list = (projectId: string, extra: Record<string, string | undefined> = {}) => query({ project_id: projectId, ...extra })
@@ -36,6 +36,8 @@ export const api = {
   run: (run: string, signal?: AbortSignal) => request<Run>(`/runs/${id(run)}`, { signal }),
   cancel: (run: string) => request<Run>(`/runs/${id(run)}/cancel`, { method: 'POST' }),
   rollback: (run: string) => request<RollbackResult>(`/runs/${id(run)}/rollback`, { method: 'POST' }),
+  diagnoseRun: (run: string) => request<DiagnosisResult>(`/runs/${id(run)}/diagnose`, { method: 'POST', timeout: 180_000 }),
+  applyRecovery: (run: string, proposal: string) => request<ApplyRecoveryResult>(`/runs/${id(run)}/recovery-proposals/${id(proposal)}/apply`, { method: 'POST' }),
   operators: (signal?: AbortSignal) => request<Operator[]>('/operators', { signal }),
   operator: (operator: string, signal?: AbortSignal) => request<OperatorDetail>(`/operators/${id(operator)}`, { signal }),
   auditRecords: (project: string, params: Record<string, string | number | undefined> = {}, signal?: AbortSignal) => request<AuditRecordPage>(`/audit/records?${query({ project_id: project, ...params })}`, { signal }),

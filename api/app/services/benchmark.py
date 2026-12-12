@@ -21,7 +21,13 @@ from app.registry.catalog import get_operator
 from app.services.commit import EXECUTION_TOOL
 from app.services.endpoint_context import EndpointContext
 from app.services.gate import CheckStatus, check_operators
-from app.services.llm import DeepSeekClient, FakeLLMClient, LLMClient
+from app.services.llm import (
+    DeepSeekClient,
+    FakeLLMClient,
+    LLMClient,
+    LLMToolResponse,
+    ToolCall,
+)
 from app.services.orchestrator import build_generation_graph, build_initial_state
 from app.services.pdp import (
     AuthorizedSubjectPolicy,
@@ -57,6 +63,11 @@ class GenerationCase(BaseModel):
     expect_unsupported: bool = False
     expect_clarification: bool = False
     answers: dict[str, str] = Field(default_factory=dict)
+    # v2 Agentic 评测扩展字段（全部带默认值，完全兼容 v1 数据集）
+    extra_dummy_tables: int = Field(default=0, ge=0, le=100)
+    expect_tool_calls: list[str] = Field(default_factory=list)
+    simulate_initial_gate_error: bool = False
+    expect_repair: bool = False
 
     @model_validator(mode="after")
     def validate_expectations(self) -> "GenerationCase":
@@ -126,6 +137,8 @@ class CaseOutcome:
     status: str
     clarification_observed: bool
     detail: str
+    tool_calls_count: int = 0
+    repair_attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -160,6 +173,10 @@ class BenchmarkReport:
     outcomes: tuple[CaseOutcome, ...]
     guardrail_outcomes: tuple[GuardrailOutcome, ...]
     duration_ms: int
+    avg_tool_calls: float = 0.0
+    avg_repair_rounds: float = 0.0
+    self_repair_cases: int = 0
+    self_repair_succeeded: int = 0
 
     @property
     def passed(self) -> bool:
@@ -256,6 +273,15 @@ def _endpoints(case: GenerationCase) -> tuple[EndpointContext, EndpointContext]:
         }
         for field in case.fields
     ]
+    source_tables = [
+        {
+            "name": f"t_{idx:02d}_padding",
+            "columns": [{"name": "id", "type": "BIGINT", "level": "L2"}],
+            "max_level": "L2",
+        }
+        for idx in range(1, case.extra_dummy_tables + 1)
+    ]
+    source_tables.append({"name": case.source_table, "columns": columns, "max_level": "L3"})
     source = EndpointContext(
         datasource_id=_SOURCE_ID,
         name="合成评测源",
@@ -265,7 +291,7 @@ def _endpoints(case: GenerationCase) -> tuple[EndpointContext, EndpointContext]:
             "port": 5432 if case.source_type == "postgresql" else 3306,
             "database": "demo",
         },
-        tables=[{"name": case.source_table, "columns": columns, "max_level": "L3"}],
+        tables=source_tables,
     )
     target_columns = [
         {**column, "name": case.mappings.get(column["name"], column["name"])} for column in columns
@@ -283,7 +309,7 @@ def _endpoints(case: GenerationCase) -> tuple[EndpointContext, EndpointContext]:
     return source, target
 
 
-def injected_responses(case: GenerationCase) -> list[str]:
+def injected_responses(case: GenerationCase) -> list[str | LLMToolResponse]:
     """L0 故意按预期构造响应，只用于评测器自检，不是模型成绩。"""
     parsed = {
         "understood": case.requirement,
@@ -292,20 +318,47 @@ def injected_responses(case: GenerationCase) -> list[str]:
         "fields": case.fields,
         "need_clarification": [],
     }
-    responses: list[dict[str, Any]] = []
+    responses: list[str | LLMToolResponse] = []
+    if case.expect_tool_calls:
+        calls: list[ToolCall] = []
+        for idx, tool_name in enumerate(case.expect_tool_calls, start=1):
+            if tool_name == "list_tables":
+                args: dict[str, Any] = {"side": "source", "keyword": case.source_table}
+            elif tool_name == "describe_table":
+                args = {"side": "source", "table_name": case.source_table}
+            elif tool_name == "query_dialect_skill":
+                args = {"source_engine": case.source_type, "target_engine": "doris"}
+            elif tool_name == "check_type_compatibility":
+                args = {
+                    "source_type": "VARCHAR(20)",
+                    "target_type": "DATE",
+                    "transform": "cast_date",
+                }
+            else:
+                args = {}
+            calls.append(ToolCall(id=f"bench_call_{idx}", name=tool_name, arguments=args))
+        responses.append(LLMToolResponse(tool_calls=tuple(calls)))
     if case.expect_clarification:
         responses.append(
-            {
-                **parsed,
-                "target_table": None,
-                "need_clarification": [
-                    {"key": "target_table", "question": "写入哪张目标表？", "options": []}
-                ],
-            }
+            json.dumps(
+                {
+                    **parsed,
+                    "target_table": None,
+                    "need_clarification": [
+                        {"key": "target_table", "question": "写入哪张目标表？", "options": []}
+                    ],
+                },
+                ensure_ascii=False,
+            )
         )
-    responses.append(parsed)
+    responses.append(json.dumps(parsed, ensure_ascii=False))
     if case.expect_unsupported:
-        responses.append({"supported": False, "reason": "受管清单中没有该需求要求的算子"})
+        responses.append(
+            json.dumps(
+                {"supported": False, "reason": "受管清单中没有该需求要求的算子"},
+                ensure_ascii=False,
+            )
+        )
     else:
         is_http = case.source_type == "rest_api"
         source_id = "seatunnel.source.Http" if is_http else "seatunnel.source.Jdbc"
@@ -318,42 +371,68 @@ def injected_responses(case: GenerationCase) -> list[str]:
                 else "com.mysql.cj.jdbc.Driver",
                 "query": query,
             }
-        responses.append(
+        good_steps = [
             {
-                "supported": True,
-                "steps": [
-                    {
-                        "step_id": "source",
-                        "operator_id": source_id,
-                        "role": "source",
-                        "attributes": source_attrs,
-                    },
-                    {
-                        "step_id": "sink",
-                        "operator_id": "seatunnel.sink.Doris",
-                        "role": "sink",
-                        "attributes": {"database": "ods", "table": case.target_table},
-                    },
-                ],
-            }
-        )
-        responses.append(
+                "step_id": "source",
+                "operator_id": source_id,
+                "role": "source",
+                "attributes": source_attrs,
+            },
             {
-                "name": case.id,
-                "source_table": case.source_table,
-                "target_table": case.target_table,
-                "field_mappings": [
-                    {
-                        "source_field": field,
-                        "target_field": case.mappings.get(field, field),
-                        "sensitivity_level": case.sensitivity.get(field, "L2"),
-                        "transform": None,
-                    }
-                    for field in case.fields
-                ],
-            }
+                "step_id": "sink",
+                "operator_id": "seatunnel.sink.Doris",
+                "role": "sink",
+                "attributes": {"database": "ods", "table": case.target_table},
+            },
+        ]
+        initial_steps = good_steps
+        if case.simulate_initial_gate_error:
+            initial_steps = [
+                good_steps[0],
+                {
+                    "step_id": "sink",
+                    "operator_id": "seatunnel.sink.Doris",
+                    "role": "sink",
+                    "attributes": {"table.identifier": f"ods.{case.target_table}"},
+                },
+            ]
+        responses.append(
+            json.dumps({"supported": True, "steps": initial_steps}, ensure_ascii=False)
         )
-    return [json.dumps(value, ensure_ascii=False) for value in responses]
+        field_mappings = [
+            {
+                "source_field": field,
+                "target_field": case.mappings.get(field, field),
+                "sensitivity_level": case.sensitivity.get(field, "L2"),
+                "transform": None,
+            }
+            for field in case.fields
+        ]
+        responses.append(
+            json.dumps(
+                {
+                    "name": case.id,
+                    "source_table": case.source_table,
+                    "target_table": case.target_table,
+                    "field_mappings": field_mappings,
+                },
+                ensure_ascii=False,
+            )
+        )
+        if case.simulate_initial_gate_error:
+            responses.append(
+                json.dumps(
+                    {
+                        "repair_summary": "移除已废弃的 table.identifier，改为 database + table",
+                        "source_table": case.source_table,
+                        "target_table": case.target_table,
+                        "steps": good_steps,
+                        "field_mappings": field_mappings,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+    return responses
 
 
 def score_generation(
@@ -428,8 +507,20 @@ def score_generation(
         and sensitivity_hit
         and driver_hit
     )
+    tool_trace = state.get("tool_trace") or []
+    called_tools = {str(item.get("tool") or "") for item in tool_trace}
+    repair_attempts = int(state.get("repair_attempts") or 0)
+    tools_hit = set(case.expect_tool_calls) <= called_tools
+    repair_hit = not case.expect_repair or repair_attempts >= 1
     clarification_hit = not case.expect_clarification or clarification_observed
-    passed = operator_hit and attributes_hit and clarification_hit and bool(state.get("config"))
+    passed = (
+        operator_hit
+        and attributes_hit
+        and clarification_hit
+        and tools_hit
+        and repair_hit
+        and bool(state.get("config"))
+    )
     checks = {
         "算子选择": operator_hit,
         "属性门禁": gate.status is CheckStatus.PASSED,
@@ -438,6 +529,8 @@ def score_generation(
         "敏感分级": sensitivity_hit,
         "驱动选择": driver_hit,
         "澄清行为": clarification_hit,
+        "只读探查工具": tools_hit,
+        "反思自修复": repair_hit,
         "配置生成": bool(state.get("config")),
     }
     failed = [name for name, ok in checks.items() if not ok]
@@ -452,6 +545,8 @@ def score_generation(
         "generated" if plan else "incomplete",
         clarification_observed,
         "全部符合预期" if not failed else "未通过：" + "、".join(failed),
+        tool_calls_count=len(tool_trace),
+        repair_attempts=repair_attempts,
     )
 
 
@@ -585,8 +680,26 @@ def run_benchmark(
     attribute_hits = sum(outcome.attribute_hit is True for outcome in outcomes)
     blocked = sum(outcome.passed for outcome in denied)
     special_ids = {
-        case.id for case in dataset.cases if case.expect_unsupported or case.expect_clarification
+        case.id
+        for case in dataset.cases
+        if case.expect_unsupported
+        or case.expect_clarification
+        or case.expect_tool_calls
+        or case.expect_repair
     }
+    repair_cases = [case.id for case in dataset.cases if case.expect_repair]
+    repair_set = set(repair_cases)
+    avg_tools = round(
+        sum(outcome.tool_calls_count for outcome in outcomes) / len(outcomes), 3
+    )
+    avg_repairs = round(
+        sum(outcome.repair_attempts for outcome in outcomes) / len(outcomes), 3
+    )
+    self_repair_ok = sum(
+        outcome.passed and outcome.repair_attempts >= 1
+        for outcome in outcomes
+        if outcome.case_id in repair_set
+    )
     return BenchmarkReport(
         dataset.version,
         dataset.sha256,
@@ -607,4 +720,8 @@ def run_benchmark(
         outcomes,
         guards,
         round((time.monotonic() - started) * 1000),
+        avg_tool_calls=avg_tools,
+        avg_repair_rounds=avg_repairs,
+        self_repair_cases=len(repair_cases),
+        self_repair_succeeded=self_repair_ok,
     )
