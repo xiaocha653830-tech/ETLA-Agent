@@ -1,0 +1,129 @@
+<script setup lang="ts">
+import { computed, shallowRef } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { api } from '../../api'
+import { useLoad } from '../../composables/useLoad'
+import { useAction } from '../../composables/useAction'
+import { useSession } from '../../composables/useSession'
+import { dateTime, shortId } from '../../utils/display'
+import PageHeader from '../shared/PageHeader.vue'
+import Feedback from '../shared/Feedback.vue'
+import EmptyState from '../shared/EmptyState.vue'
+import StatusBadge from '../shared/StatusBadge.vue'
+import ChartRenderer from './ChartRenderer.vue'
+
+const route = useRoute()
+const router = useRouter()
+const { state } = useSession()
+const action = useAction()
+
+const sources = useLoad(signal => api.datasources(state.projectId, signal), () => state.projectId)
+const sessions = useLoad(signal => api.analysisSessions(state.projectId, signal), () => state.projectId)
+const sessionId = computed(() => String(route.params.id || sessions.data.value?.[0]?.id || ''))
+const queries = useLoad(signal => api.analysisQueries(sessionId.value, signal), () => sessionId.value)
+
+const selectedDs = shallowRef('')
+const title = shallowRef('数据探索分析')
+const question = shallowRef('')
+
+function createSession() {
+  const dsId = selectedDs.value || sources.data.value?.[0]?.id
+  if (!dsId) return
+  return action.run(
+    () => api.createAnalysisSession({ project_id: state.projectId, datasource_id: dsId, title: title.value || '新分析会话' }),
+    async created => { await sessions.reload(); await router.push(`/analysis/${created.id}`) },
+    '已创建只读分析会话。',
+  )
+}
+
+function ask() {
+  if (!sessionId.value || !question.value.trim()) return
+  const q = question.value.trim()
+  return action.run(
+    () => api.runAnalysisQuery(sessionId.value, q),
+    async () => { question.value = ''; await queries.reload() },
+  )
+}
+</script>
+<template>
+  <PageHeader title="ETLA Studio — 智能分析" description="受管只读自然语言问数：6 层 SQL 安全网关、自动 LIMIT、L3/L4 动态脱敏与声明式图表。" />
+  <nav class="tabs">
+    <RouterLink to="/studio">智能迁移 (ETL)</RouterLink>
+    <RouterLink to="/analysis" class="selected">智能分析 (Analysis)</RouterLink>
+    <RouterLink to="/versions">版本与质量</RouterLink>
+    <RouterLink to="/governance">算子能力</RouterLink>
+  </nav>
+  <div class="stack">
+    <Feedback :error="action.error.value || sources.error.value || sessions.error.value || queries.error.value" :success="action.success.value" />
+    <div class="analysis-grid">
+      <aside class="panel stack">
+        <h2>分析会话</h2>
+        <label>目标数据源
+          <select v-model="selectedDs">
+            <option value="">选择已探查数据源</option>
+            <option v-for="ds in sources.data.value ?? []" :key="ds.id" :value="ds.id">{{ ds.name }} ({{ ds.type }})</option>
+          </select>
+        </label>
+        <label>会话标题<input v-model="title" placeholder="例如：大区销售分析" /></label>
+        <button class="btn btn-primary" :disabled="action.busy.value || !(selectedDs || sources.data.value?.length)" @click="createSession">新建分析会话</button>
+        <hr class="divider" />
+        <button v-for="s in sessions.data.value ?? []" :key="s.id" class="sess-item" :class="{ selected: sessionId === s.id }" @click="router.push(`/analysis/${s.id}`)">
+          <strong>{{ s.title }}</strong>
+          <span class="small muted">{{ shortId(s.id) }} · {{ dateTime(s.created_at) }}</span>
+        </button>
+        <p v-if="!sessions.data.value?.length" class="small muted">暂无分析会话，先选择一个数据源创建。</p>
+      </aside>
+      <section class="panel stack">
+        <template v-if="sessionId">
+          <div class="stack-sm">
+            <label>输入自然语言分析问题
+              <textarea v-model="question" rows="2" placeholder="例如：统计各大区订单总金额，按金额降序展示前 10 名" />
+            </label>
+            <div class="actions spread">
+              <span class="small muted">仅允许只读 SELECT，L3/L4 敏感列自动脱敏，全程写入 M11 审计账本。</span>
+              <button class="btn btn-primary" :disabled="action.busy.value || !question.trim()" @click="ask">执行只读分析</button>
+            </div>
+          </div>
+          <EmptyState v-if="queries.loading.value && !queries.data.value" title="加载历史查询" loading />
+          <div v-for="item in queries.data.value ?? []" :key="item.id" class="query-card stack-sm">
+            <div class="panel-title">
+              <strong>{{ item.question }}</strong>
+              <StatusBadge :status="item.status" />
+            </div>
+            <Feedback v-if="item.error" :error="item.error" />
+            <p v-if="item.insight_summary" class="small">{{ item.insight_summary }}</p>
+            <ChartRenderer v-if="item.chart_spec && item.status === 'succeeded'" :spec="item.chart_spec" />
+            <details v-if="item.generated_sql">
+              <summary class="small">查看只读 SQL（耗时 {{ item.duration_ms }} ms / {{ item.row_count }} 行）</summary>
+              <pre class="code-block">{{ item.generated_sql }}</pre>
+            </details>
+            <div v-if="item.result_preview.length" class="table-wrap">
+              <table>
+                <thead><tr><th v-for="col in item.result_columns" :key="col">{{ col }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="(row, rIdx) in item.result_preview.slice(0, 20)" :key="rIdx">
+                    <td v-for="col in item.result_columns" :key="col">{{ row[col] ?? '—' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="item.status === 'succeeded'" class="actions spread">
+              <span class="small muted" v-if="item.masked_columns.length">已脱敏敏感列：{{ item.masked_columns.join(', ') }}</span>
+              <span v-else class="small muted">无敏感列命中</span>
+              <RouterLink to="/studio" class="btn">基于此口径发起 ETL 迁移</RouterLink>
+            </div>
+          </div>
+          <EmptyState v-if="!(queries.data.value?.length) && !queries.loading.value" title="开始提问" description="输入业务问题，系统将自动生成只读 SQL、过 6 层安全校验并输出统计图表。" />
+        </template>
+        <EmptyState v-else title="请选择或创建一个分析会话" />
+      </section>
+    </div>
+  </div>
+</template>
+<style scoped>
+.analysis-grid{display:grid;grid-template-columns:280px minmax(0,1fr);gap:22px;align-items:start}
+.sess-item{display:flex;flex-direction:column;gap:6px;padding:12px;border:1px solid transparent;border-radius:6px;background:var(--canvas);text-align:left;color:#000}
+.sess-item.selected{border-color:#000}
+.query-card{border:1px solid var(--line);border-radius:6px;padding:16px}
+@media(max-width:1050px){.analysis-grid{grid-template-columns:1fr}}
+</style>

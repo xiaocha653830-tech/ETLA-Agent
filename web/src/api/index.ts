@@ -1,5 +1,5 @@
 import { query, request } from './client'
-import type { User, Project, Member, Role, Datasource, Profile, Generation, VersionSummary, Version, VersionDiff, QualityRule, PreparationSummary, Preparation, Run, RollbackResult, DiagnosisResult, ApplyRecoveryResult, Operator, OperatorDetail, AuditRecordPage, AuditVerification } from '../types'
+import type { User, Project, Member, Role, Datasource, Profile, Generation, VersionSummary, Version, VersionDiff, QualityRule, PreparationSummary, Preparation, Run, RollbackResult, DiagnosisResult, ApplyRecoveryResult, AnalysisSession, AnalysisQuery, Operator, OperatorDetail, AuditRecordPage, AuditVerification } from '../types'
 
 const id = encodeURIComponent
 const list = (projectId: string, extra: Record<string, string | undefined> = {}) => query({ project_id: projectId, ...extra })
@@ -43,4 +43,8 @@ export const api = {
   auditRecords: (project: string, params: Record<string, string | number | undefined> = {}, signal?: AbortSignal) => request<AuditRecordPage>(`/audit/records?${query({ project_id: project, ...params })}`, { signal }),
   auditVerification: (project: string, refresh = false, signal?: AbortSignal) => request<AuditVerification>(`/audit/verification?${query({ project_id: project, refresh: refresh ? 'true' : undefined })}`, { signal }),
   auditReportPath: (project: string, format: 'json' | 'ndjson') => `/audit/report?${query({ project_id: project, format })}`,
+  analysisSessions: (project: string, signal?: AbortSignal) => request<AnalysisSession[]>(`/analysis/sessions?${list(project)}`, { signal }),
+  createAnalysisSession: (body: { project_id: string; datasource_id: string; title: string }) => request<AnalysisSession>('/analysis/sessions', { method: 'POST', body }),
+  analysisQueries: (session: string, signal?: AbortSignal) => request<AnalysisQuery[]>(`/analysis/sessions/${id(session)}/queries`, { signal }),
+  runAnalysisQuery: (session: string, question: string) => request<AnalysisQuery>(`/analysis/sessions/${id(session)}/query`, { method: 'POST', body: { question }, timeout: 180_000 }),
 }
