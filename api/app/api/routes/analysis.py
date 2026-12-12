@@ -44,7 +44,7 @@ def open_readonly_engine(datasource: Datasource) -> Engine:
     """按受管凭据构造只读查询引擎；测试可通过 monkeypatch 替换为内存 SQLite 引擎。"""
     secret: dict[str, str] = {}
     if datasource.credential_ref:
-        secret = get_credential_service().get(datasource.credential_ref)
+        secret = get_credential_service().resolve(datasource.credential_ref)
     return build_engine(
         ConnectionSpec(type=datasource.type, config=datasource.config or {}, secret=secret)
     )

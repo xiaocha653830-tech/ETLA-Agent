@@ -212,3 +212,31 @@ def test_analysis_blocks_malicious_sql_without_retry(
     assert body["status"] == "blocked"
     assert body["repair_attempts"] == 0
     assert "拦截" in body["error"]
+
+
+def test_open_readonly_engine_resolves_credential_via_credential_service(
+    tmp_path, monkeypatch
+):
+    from app.api.routes import analysis as route
+    from app.models.datasource import Datasource, DatasourceType
+    from app.services.credentials import CredentialService, LocalSecretProvider
+
+    cred_svc = CredentialService(
+        LocalSecretProvider(tmp_path / "secrets.enc", "test-secret-key-at-least-32-bytes")
+    )
+    ref = cred_svc.issue_ref({"username": "ro_user", "password": "ro_password"})
+    captured: list = []
+
+    monkeypatch.setattr(route, "get_credential_service", lambda: cred_svc)
+    monkeypatch.setattr(route, "build_engine", lambda spec: captured.append(spec) or "engine")
+
+    ds = Datasource(
+        project_id=uuid.uuid4(),
+        name="MySQL 只读源",
+        type=DatasourceType.MYSQL,
+        config={"host": "127.0.0.1", "port": 3306, "database": "demo"},
+        credential_ref=ref,
+    )
+    assert route.open_readonly_engine(ds) == "engine"
+    assert len(captured) == 1
+    assert captured[0].secret == {"username": "ro_user", "password": "ro_password"}
