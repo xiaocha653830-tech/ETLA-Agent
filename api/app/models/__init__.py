@@ -4,6 +4,7 @@
 Alembic autogenerate 与测试建表都依赖这一点。
 """
 
+from app.models.analysis import AnalysisQuery, AnalysisQueryStatus, AnalysisSession
 from app.models.approval import (
     Approval,
     ApprovalDecision,
@@ -41,6 +42,9 @@ from app.models.quality import QualityReport
 from app.models.version import PipelineVersion, VersionStatus
 
 __all__ = [
+    "AnalysisQuery",
+    "AnalysisQueryStatus",
+    "AnalysisSession",
     "Approval",
     "ApprovalDecision",
     "ApprovalDimension",

@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.routes import (
+    analysis,
     approvals,
     audit,
     auth,
@@ -94,3 +95,5 @@ app.include_router(registry_router, prefix=API_V1)
 # M11 审计与证据账本：检索事件链、校验链完整性、导出审计报告（API-11 ~ API-13）
 app.include_router(audit.router, prefix=API_V1)
 app.include_router(benchmark.router, prefix=API_V1)
+# ETLA P2：受管只读智能分析（NL2SQL + 6 层安全网关 + 统计洞察与图表 Spec）
+app.include_router(analysis.router, prefix=API_V1)
