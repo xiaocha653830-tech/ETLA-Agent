@@ -7,7 +7,12 @@
   4. 外部存储不可用时熔断并平滑降级，绝不阻塞 ETL 主链路。
 """
 
-from app.services.semantic.embedding import EmbeddingClient, FakeEmbeddingClient
+from app.services.semantic.embedding import (
+    EmbeddingClient,
+    FakeEmbeddingClient,
+    OpenAICompatibleEmbeddingClient,
+    build_embedding_client,
+)
 from app.services.semantic.models import (
     ColumnOverlay,
     MappingCandidate,
@@ -19,8 +24,20 @@ from app.services.semantic.models import (
     TableOverlay,
     UnifiedColumnDoc,
 )
-from app.services.semantic.overlay import merge_profile_with_overlay, parse_yaml_overlay
+from app.services.semantic.overlay import (
+    extract_safe_enum_candidates_from_tables,
+    merge_profile_with_overlay,
+    parse_yaml_overlay,
+)
 from app.services.semantic.retriever import MappingCandidateRetriever
+from app.services.semantic.runtime import (
+    IndexProfileSummary,
+    SemanticRuntime,
+    get_semantic_runtime,
+    merge_semantic_overlays,
+    reset_semantic_runtime,
+    resolve_project_tenant_id,
+)
 from app.services.semantic.stores import (
     ColumnSemanticStore,
     InMemoryColumnSemanticStore,
@@ -36,17 +53,26 @@ __all__ = [
     "FakeEmbeddingClient",
     "InMemoryColumnSemanticStore",
     "InMemoryValueCatalogStore",
+    "IndexProfileSummary",
     "MappingCandidate",
     "MappingCandidateMatrix",
     "MappingCandidateRetriever",
     "MetadataScope",
     "MetricOverlay",
+    "OpenAICompatibleEmbeddingClient",
     "SemanticOverlay",
+    "SemanticRuntime",
     "SourceColumnCandidates",
     "TableOverlay",
     "UnifiedColumnDoc",
     "ValueCatalogStore",
+    "build_embedding_client",
     "deterministic_point_id",
+    "extract_safe_enum_candidates_from_tables",
+    "get_semantic_runtime",
     "merge_profile_with_overlay",
+    "merge_semantic_overlays",
     "parse_yaml_overlay",
+    "reset_semantic_runtime",
+    "resolve_project_tenant_id",
 ]

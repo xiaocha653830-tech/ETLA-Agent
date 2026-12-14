@@ -204,6 +204,7 @@ def build_plan_messages(
     source_context: str,
     target_context: str,
     mapping_candidates: str = "",
+    analysis_evidence: str = "",
 ) -> list[Message]:
     blocks = [
         f"【源端数据源】\n{source_context}",
@@ -211,6 +212,8 @@ def build_plan_messages(
         f"【已解析的需求】\n{parsed}",
         f"【已确定的算子链】\n{steps}",
     ]
+    if analysis_evidence.strip():
+        blocks.append(analysis_evidence.strip())
     if mapping_candidates.strip():
         blocks.append(mapping_candidates.strip())
     return [

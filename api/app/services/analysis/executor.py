@@ -1,12 +1,26 @@
-"""受控只读 SQL 执行器与 L3/L4 动态结果脱敏（ETLA P1）。"""
+"""受控只读 SQL 执行器与 L3/L4 动态结果脱敏（ETLA P0 安全加固）。
+
+安全策略：
+  - L1–L4：基于 sqlglot AST 的确定性只读校验与强制表白名单（fail-closed）；
+  - L5：数据库 EXPLAIN 预检；
+  - L6：按数据源方言（PostgreSQL / MySQL / Doris / SQLite）强制开启数据库级只读模式
+    与语句超时保护；任何只读/超时设置失败一律 fail-closed 阻断并落审计，绝不静默跳过；
+  - 事务隔离：查询始终在显式事务中运行并在结束后强制 rollback，绝不 commit；
+  - 动态脱敏：查询结果中的 L3/L4 敏感列在返回前完成脱敏，绝不导出明文 PII。
+"""
+
+from __future__ import annotations
 
 import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.errors import PermissionDenied
@@ -14,11 +28,23 @@ from app.services.analysis.sql_guard import SqlGuardReport, validate_readonly_sq
 from app.services.audit import (
     EVENT_ANALYSIS_BLOCKED,
     EVENT_ANALYSIS_EXECUTED,
+    EVENT_ANALYSIS_FAILED,
+    EVENT_ANALYSIS_TIMEOUT,
     record_audit,
 )
 from app.services.sensitivity import SensitivityLevel, assess_column, mask_value
 
 logger = logging.getLogger(__name__)
+
+_TIMEOUT_KEYWORDS = (
+    "timeout",
+    "timed out",
+    "statement timeout",
+    "max_execution_time",
+    "query_timeout",
+    "canceling statement due to statement timeout",
+    "maximum statement execution time exceeded",
+)
 
 
 @dataclass(frozen=True)
@@ -35,6 +61,21 @@ class AnalysisExecutionResult:
     warnings: list[str] = field(default_factory=list)
 
 
+def _json_safe_value(value: Any) -> Any:
+    """将数据库驱动返回的 Decimal / date / datetime / UUID 等转为 JSON 可序列化值。"""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return f"<bytes:{len(value)}>"
+    return str(value)
+
+
 def mask_result_rows(
     columns: list[str],
     raw_rows: list[dict[str, Any]],
@@ -49,7 +90,7 @@ def mask_result_rows(
         if declared in ("L3", "L4"):
             level_by_col[col] = SensitivityLevel(declared)
             continue
-        # 若列是表达式别名（如 col_alias）未在 MetadataProfile 中显式命中，用前 10 行做值域兜底识别
+        # 若列是表达式别名未在 MetadataProfile 中显式命中，用前 10 行做值域兜底识别
         samples = [str(row.get(col)) for row in raw_rows[:10] if row.get(col) is not None]
         inferred = assess_column(col, samples)
         if inferred.level in (SensitivityLevel.L3, SensitivityLevel.L4):
@@ -69,29 +110,116 @@ def mask_result_rows(
     return masked_rows, sorted(level_by_col.keys())
 
 
-def _apply_readonly_session(conn: Any, dialect: str, timeout_seconds: int) -> None:
-    """L6 数据库级只读事务与超时保护（按方言尽力施加硬约束）。"""
-    d = dialect.lower()
+def _resolve_strategy_dialect(dialect: str, datasource_type: str | None) -> str:
+    """结合实际数据库驱动方言与业务 datasource_type 确定只读策略。
+
+    - 若实际连接引擎为 sqlite（如离线测试引擎），走 sqlite 只读策略；
+    - 若实际连接引擎为 mysql 协议，依据 datasource_type 精确区分 doris 与 mysql；
+    - 若实际连接引擎为 postgres，走 postgresql 策略。
+    """
+    d = (dialect or "").strip().lower()
+    ds = (datasource_type or "").strip().lower()
     if "sqlite" in d:
-        conn.execute(text("PRAGMA query_only = ON"))
-    elif "postgres" in d:
-        conn.execute(text("SET LOCAL TRANSACTION READ ONLY"))
-        conn.execute(text(f"SET LOCAL statement_timeout = '{int(timeout_seconds)}s'"))
-    elif "mysql" in d or "doris" in d:
+        return "sqlite"
+    if "postgres" in d:
+        return "postgresql"
+    if "mysql" in d:
+        return "doris" if ds == "doris" else "mysql"
+    if ds in ("doris", "mysql", "postgresql", "postgres", "sqlite"):
+        return "postgresql" if ds == "postgres" else ds
+    return d or "unknown"
+
+
+def _apply_readonly_session(
+    conn: Any,
+    dialect: str,
+    timeout_seconds: int,
+    *,
+    datasource_type: str | None = None,
+) -> list[str]:
+    """L6 分方言数据库级只读模式与超时硬约束（严格 fail-closed）。
+
+    返回实际执行的保护语句列表（便于审计与单测验证）。
+    任何只读模式或超时设置失败、或未知方言，一律抛出 :class:`PermissionDenied`。
+    """
+    timeout_sec = max(1, int(timeout_seconds))
+    timeout_ms = timeout_sec * 1000
+    strategy = _resolve_strategy_dialect(dialect, datasource_type)
+    statements: list[str]
+
+    if strategy == "sqlite":
+        statements = ["PRAGMA query_only = ON"]
+    elif strategy == "postgresql":
+        statements = [
+            "SET LOCAL TRANSACTION READ ONLY",
+            f"SET LOCAL statement_timeout = {timeout_ms}",
+            f"SET LOCAL lock_timeout = {min(timeout_ms, 5000)}",
+        ]
+    elif strategy == "mysql":
+        statements = [
+            "SET SESSION TRANSACTION READ ONLY",
+            f"SET SESSION MAX_EXECUTION_TIME = {timeout_ms}",
+        ]
+    elif strategy == "doris":
+        # Doris FE：强制设置会话级 query_timeout（单位秒）与只读事务标志；任一失败即 fail-closed
+        statements = [
+            "SET SESSION TRANSACTION READ ONLY",
+            f"SET SESSION query_timeout = {timeout_sec}",
+        ]
+    else:
+        raise PermissionDenied(
+            f"L6 拦截：不支持的数据源只读策略（dialect={dialect}, type={datasource_type}），"
+            "已按 fail-closed 拒绝执行"
+        )
+
+    executed: list[str] = []
+    for stmt in statements:
         try:
-            conn.execute(text("SET SESSION TRANSACTION READ ONLY"))
-        except Exception:  # noqa: BLE001 —— 部分 Doris 版本不支持该会话变量
-            logger.debug("方言 %s 不支持 SET SESSION TRANSACTION READ ONLY，已跳过", d)
-        try:
-            conn.execute(text(f"SET SESSION MAX_EXECUTION_TIME = {int(timeout_seconds) * 1000}"))
-        except Exception:  # noqa: BLE001
-            logger.debug("方言 %s 不支持 MAX_EXECUTION_TIME，已跳过", d)
+            conn.execute(text(stmt))
+            executed.append(stmt)
+        except Exception as exc:  # noqa: BLE001 —— 只读或超时设置失败必须 fail-closed
+            logger.warning(
+                "L6 只读/超时会话保护设置失败 [strategy=%s stmt=%s]：%s",
+                strategy,
+                stmt,
+                exc,
+            )
+            raise PermissionDenied(
+                f"L6 拦截：数据库只读或超时保护设置失败（{strategy}: {stmt}），"
+                f"已按 fail-closed 拒绝执行（{exc.__class__.__name__}）"
+            ) from exc
+    return executed
 
 
 def _explain_sql(conn: Any, dialect: str, sql: str) -> None:
-    """L5 EXPLAIN 预检（修复 Data-Agent 缺少空格的 ``explain{sql}`` 缺陷）。"""
+    """L5 EXPLAIN 预检。"""
     prefix = "EXPLAIN QUERY PLAN " if "sqlite" in dialect.lower() else "EXPLAIN "
     conn.execute(text(prefix + sql))
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    msg = str(getattr(exc, "orig", None) or exc).lower()
+    return any(kw in msg for kw in _TIMEOUT_KEYWORDS)
+
+
+def _record_audit_safe(
+    audit_db: Session | None,
+    *,
+    event_type: str,
+    actor: str | None,
+    project_id: uuid.UUID | None,
+    payload: dict[str, Any],
+) -> None:
+    if audit_db is None or actor is None:
+        return
+    record_audit(
+        audit_db,
+        event_type=event_type,
+        actor=actor,
+        project_id=project_id,
+        payload=payload,
+    )
+    audit_db.commit()
 
 
 def execute_readonly_query(
@@ -103,66 +231,115 @@ def execute_readonly_query(
     max_rows: int = 500,
     timeout_seconds: int = 15,
     run_explain: bool = True,
+    datasource_type: str | None = None,
+    default_schema: str | None = None,
     audit_db: Session | None = None,
     actor: str | None = None,
     project_id: uuid.UUID | None = None,
     datasource_id: uuid.UUID | None = None,
 ) -> AnalysisExecutionResult:
-    """完整执行 6 层只读安全校验、限时只读查询、结果脱敏与 M11 审计留痕。"""
+    """完整执行 AST 安全校验、分方言只读超时保护、限时查询、结果脱敏与 M11 审计留痕。"""
+    dialect = getattr(getattr(engine, "dialect", None), "name", "") or ""
     guard = validate_readonly_sql(
         raw_sql,
         allowed_tables=allowed_tables,
         max_rows=max_rows,
+        dialect=datasource_type or dialect,
+        default_schema=default_schema,
     )
     if not guard.allowed:
-        if audit_db is not None and actor is not None:
-            record_audit(
-                audit_db,
-                event_type=EVENT_ANALYSIS_BLOCKED,
-                actor=actor,
-                project_id=project_id,
-                payload={
-                    "datasource_id": str(datasource_id) if datasource_id else None,
-                    "sql_sha256": guard.sql_sha256,
-                    "violations": guard.violations,
-                },
-            )
-            audit_db.commit()
-        raise PermissionDenied("；".join(guard.violations))
-
-    dialect = engine.dialect.name
-    started = time.perf_counter()
-
-    with engine.connect() as conn:
-        _apply_readonly_session(conn, dialect, timeout_seconds)
-        if run_explain:
-            _explain_sql(conn, dialect, guard.sanitized_sql)
-        cursor = conn.execute(text(guard.sanitized_sql))
-        columns = list(cursor.keys())
-        fetched = cursor.fetchmany(max_rows + 1)
-
-    duration_ms = int((time.perf_counter() - started) * 1000)
-    truncated = len(fetched) > max_rows
-    sliced = fetched[:max_rows]
-    raw_rows = [dict(zip(columns, row, strict=True)) for row in sliced]
-    masked_rows, masked_columns = mask_result_rows(columns, raw_rows, column_sensitivity)
-
-    if audit_db is not None and actor is not None:
-        record_audit(
+        _record_audit_safe(
             audit_db,
-            event_type=EVENT_ANALYSIS_EXECUTED,
+            event_type=EVENT_ANALYSIS_BLOCKED,
             actor=actor,
             project_id=project_id,
             payload={
                 "datasource_id": str(datasource_id) if datasource_id else None,
                 "sql_sha256": guard.sql_sha256,
                 "referenced_tables": guard.referenced_tables,
-                "row_count": len(masked_rows),
-                "duration_ms": duration_ms,
-                "masked_columns": masked_columns,
+                "violations": guard.violations,
             },
         )
-        audit_db.commit()
+        raise PermissionDenied("；".join(guard.violations))
+
+    started = time.perf_counter()
+    try:
+        with engine.connect() as conn:
+            trans = conn.begin()
+            try:
+                readonly_guards = _apply_readonly_session(
+                    conn,
+                    dialect,
+                    timeout_seconds,
+                    datasource_type=datasource_type,
+                )
+                if run_explain:
+                    _explain_sql(conn, dialect, guard.sanitized_sql)
+                cursor = conn.execute(text(guard.sanitized_sql))
+                columns = list(cursor.keys())
+                fetched = cursor.fetchmany(max_rows + 1)
+            finally:
+                # 始终回滚只读事务，绝不 commit，彻底杜绝隐式写提交
+                if trans.is_active:
+                    trans.rollback()
+    except PermissionDenied as exc:
+        _record_audit_safe(
+            audit_db,
+            event_type=EVENT_ANALYSIS_BLOCKED,
+            actor=actor,
+            project_id=project_id,
+            payload={
+                "datasource_id": str(datasource_id) if datasource_id else None,
+                "sql_sha256": guard.sql_sha256,
+                "referenced_tables": guard.referenced_tables,
+                "violations": [exc.message],
+            },
+        )
+        raise
+    except (OperationalError, SQLAlchemyError) as exc:
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        is_timeout = _is_timeout_error(exc)
+        _record_audit_safe(
+            audit_db,
+            event_type=EVENT_ANALYSIS_TIMEOUT if is_timeout else EVENT_ANALYSIS_FAILED,
+            actor=actor,
+            project_id=project_id,
+            payload={
+                "datasource_id": str(datasource_id) if datasource_id else None,
+                "sql_sha256": guard.sql_sha256,
+                "referenced_tables": guard.referenced_tables,
+                "duration_ms": duration_ms,
+                "timeout_seconds": timeout_seconds,
+                "error_type": exc.__class__.__name__,
+            },
+        )
+        raise
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    truncated = len(fetched) > max_rows
+    sliced = fetched[:max_rows]
+    raw_rows = [
+        {col: _json_safe_value(val) for col, val in zip(columns, row, strict=True)}
+        for row in sliced
+    ]
+    masked_rows, masked_columns = mask_result_rows(columns, raw_rows, column_sensitivity)
+
+    _record_audit_safe(
+        audit_db,
+        event_type=EVENT_ANALYSIS_EXECUTED,
+        actor=actor,
+        project_id=project_id,
+        payload={
+            "datasource_id": str(datasource_id) if datasource_id else None,
+            "sql_sha256": guard.sql_sha256,
+            "referenced_tables": guard.referenced_tables,
+            "row_count": len(masked_rows),
+            "truncated": truncated,
+            "duration_ms": duration_ms,
+            "masked_columns": masked_columns,
+            "readonly_guards": readonly_guards,
+        },
+    )
 
     return AnalysisExecutionResult(
         sql=guard.sanitized_sql,

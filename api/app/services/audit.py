@@ -91,6 +91,12 @@ EVENT_ROLLBACK_EXECUTED = "rollback.executed"
 EVENT_ROLLBACK_SKIPPED = "rollback.skipped"
 EVENT_ANALYSIS_EXECUTED = "analysis.executed"
 EVENT_ANALYSIS_BLOCKED = "analysis.blocked"
+EVENT_ANALYSIS_FAILED = "analysis.failed"
+EVENT_ANALYSIS_TIMEOUT = "analysis.timeout"
+EVENT_ORCHESTRATOR_TASK_CREATED = "orchestrator.task_created"
+EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED = "orchestrator.migration_confirmed"
+EVENT_ORCHESTRATOR_RECONCILED = "orchestrator.reconciled"
+EVENT_ORCHESTRATOR_TASK_FAILED = "orchestrator.task_failed"
 
 # 终态事件按状态拼出：``execution.succeeded`` / ``execution.failed`` / ``execution.cancelled``。
 # 不为三种终态各写一个常量，是因为它们本来就是「同一个动作的不同结局」。

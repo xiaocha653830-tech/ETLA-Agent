@@ -247,7 +247,7 @@ def render_seatunnel_config(
     header = "\n".join(
         [
             "# ============================================================",
-            "# ETL-Agent 生成的作业配置候选（FR-13）",
+            "# ETLA-Agent 生成的作业配置候选（FR-13）",
             f"# 方案：{plan.get('name', '')}",
             f"# run_id：{run_id}",
             f"# 源端：{source.name}　　目标端：{target.name}",

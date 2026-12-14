@@ -35,7 +35,7 @@ function leave() { logout(); void router.replace('/login') }
   <div class="app-layout">
     <button v-if="mobileOpen" class="nav-overlay" aria-label="关闭导航" @click="mobileOpen = false" />
     <aside class="sidebar" :class="{ 'sidebar-open': mobileOpen }">
-      <div class="brand-row"><RouterLink to="/dashboard" class="brand">ETL-Agent</RouterLink><button class="mobile-only icon-button" aria-label="关闭导航" @click="mobileOpen = false"><X :size="20" /></button></div>
+      <div class="brand-row"><RouterLink to="/dashboard" class="brand">ETLA-Agent</RouterLink><button class="mobile-only icon-button" aria-label="关闭导航" @click="mobileOpen = false"><X :size="20" /></button></div>
       <p class="sidebar-caption">数据集成控制台</p>
       <label class="project-switch"><Folder :size="16" /><select aria-label="切换项目" :value="state.projectId" :disabled="state.loading || action.busy.value" @change="changeProject"><option v-if="!state.projects.length" value="">尚无项目</option><option v-for="item in state.projects" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
       <nav aria-label="主导航"><RouterLink v-for="item in navigation" :key="item.to" :to="item.to" :class="{ active: activeSection?.to === item.to }" @click="mobileOpen = false"><component :is="item.icon" :size="19" />{{ item.label }}</RouterLink></nav>

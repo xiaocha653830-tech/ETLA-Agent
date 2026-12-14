@@ -60,6 +60,11 @@ class Datasource(Base, TimestampMixin):
     # 凭据引用：明文只存在于凭据服务，此处仅存句柄
     credential_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     credential_fingerprint: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Analysis 独立只读账号凭据引用：与 ETL 写凭据隔离，杜绝依赖应用层校验保障只读
+    readonly_credential_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    readonly_credential_fingerprint: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
     status: Mapped[DatasourceStatus] = mapped_column(
         Enum(DatasourceStatus, name="datasource_status"),
         default=DatasourceStatus.REGISTERED,
@@ -74,6 +79,11 @@ class Datasource(Base, TimestampMixin):
     def has_credential(self) -> bool:
         """对外只暴露「是否已配置凭据」，不暴露引用本身。"""
         return self.credential_ref is not None
+
+    @property
+    def has_readonly_credential(self) -> bool:
+        """对外只暴露「是否已配置独立只读凭据」。"""
+        return self.readonly_credential_ref is not None
 
 
 class MetadataProfile(Base, TimestampMixin):

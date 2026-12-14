@@ -96,12 +96,15 @@ class GenerationState(TypedDict, total=False):
     config: str
     warnings: list[str]
 
-    # P0/P1 自检反思与只读探查闭环轨迹（均保持 JSON 可序列化，兼容 PostgresSaver）。
+    # P0/P1 自检反思、语义检索与只读探查闭环轨迹（均保持 JSON 可序列化，兼容 PostgresSaver）。
     render_error: str
     gate_report: dict[str, Any]
     repair_attempts: int
     repair_history: list[dict[str, Any]]
     tool_trace: list[dict[str, Any]]
+    semantic_retrieval_used: bool
+    semantic_candidate_count: int
+    analysis_evidence_text: str
 
 
 # --------------------------------------------------------------------------
@@ -337,6 +340,8 @@ def build_generation_graph(
         parsed = state.get("parsed") or {}
         warnings = list(state.get("warnings") or [])
         mapping_candidates_text = ""
+        semantic_used = False
+        semantic_candidate_count = 0
 
         if semantic_retriever is not None:
             src_ctx = EndpointContext(**state["source_meta"])
@@ -360,11 +365,18 @@ def build_generation_graph(
                     profile_id=tgt_ctx.profile_id or "latest",
                     engine=tgt_ctx.type,
                 )
+                # auto_sync_safe_enums=True：自动抽取 L1/L2 低基数安全样本值，L3/L4 硬拦截
                 src_docs = merge_profile_with_overlay(
-                    scope=src_scope, tables=[src_table_meta], overlay=source_overlay
+                    scope=src_scope,
+                    tables=[src_table_meta],
+                    overlay=source_overlay,
+                    auto_sync_safe_enums=True,
                 ).docs
                 tgt_docs = merge_profile_with_overlay(
-                    scope=tgt_scope, tables=[tgt_table_meta], overlay=target_overlay
+                    scope=tgt_scope,
+                    tables=[tgt_table_meta],
+                    overlay=target_overlay,
+                    auto_sync_safe_enums=True,
                 ).docs
                 matrix = semantic_retriever.retrieve(
                     source_docs=src_docs,
@@ -373,6 +385,8 @@ def build_generation_graph(
                     source_table=src_tbl,
                     target_table=tgt_tbl,
                 )
+                semantic_used = True
+                semantic_candidate_count = sum(len(c.candidates) for c in matrix.columns)
                 mapping_candidates_text = matrix.to_prompt_text()
                 if matrix.degraded and matrix.degraded_reason:
                     warnings.append(matrix.degraded_reason)
@@ -384,6 +398,7 @@ def build_generation_graph(
                 source_context=state["source_context"],
                 target_context=state["target_context"],
                 mapping_candidates=mapping_candidates_text,
+                analysis_evidence=str(state.get("analysis_evidence_text") or ""),
             )
         )
 
@@ -421,7 +436,12 @@ def build_generation_graph(
             # FR-32：质量契约由数据工程师显式声明，模型不生成
             "quality_rules": [],
         }
-        return {"plan": plan, "warnings": warnings}
+        return {
+            "plan": plan,
+            "warnings": warnings,
+            "semantic_retrieval_used": semantic_used,
+            "semantic_candidate_count": semantic_candidate_count,
+        }
 
     def generate_config(state: GenerationState) -> dict[str, Any]:
         """渲染 SeaTunnel 配置候选（FR-13）。
@@ -678,6 +698,7 @@ def build_initial_state(
     requirement: str,
     source: EndpointContext,
     target: EndpointContext,
+    analysis_evidence_text: str = "",
 ) -> GenerationState:
     """组装入图状态 —— 把 dataclass 摊平成 JSON 可序列化的 dict。"""
     return {
@@ -710,4 +731,5 @@ def build_initial_state(
         "repair_attempts": 0,
         "repair_history": [],
         "tool_trace": [],
+        "analysis_evidence_text": analysis_evidence_text,
     }

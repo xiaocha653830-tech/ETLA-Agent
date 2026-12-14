@@ -21,6 +21,7 @@ from app.api.routes import (
     commits,
     datasources,
     health,
+    orchestrator,
     pipelines,
     projects,
     runs,
@@ -62,7 +63,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title=settings.app_name,
     version="0.1.0",
-    description="生产级 ETL-Agent 数据集成平台 — 控制面 API",
+    description="生产级 ETLA-Agent 双引擎数据集成与智能分析平台 — 控制面 API",
     lifespan=lifespan,
 )
 
@@ -95,5 +96,7 @@ app.include_router(registry_router, prefix=API_V1)
 # M11 审计与证据账本：检索事件链、校验链完整性、导出审计报告（API-11 ~ API-13）
 app.include_router(audit.router, prefix=API_V1)
 app.include_router(benchmark.router, prefix=API_V1)
-# ETLA P2：受管只读智能分析（NL2SQL + 6 层安全网关 + 统计洞察与图表 Spec）
+# ETLA P2：受管只读智能分析（NL2SQL + AST 安全网关 + 统计洞察与图表 Spec）
 app.include_router(analysis.router, prefix=API_V1)
+# ETLA P1：Unified Orchestrator（analysis / migration / hybrid 统一调度与对账）
+app.include_router(orchestrator.router, prefix=API_V1)

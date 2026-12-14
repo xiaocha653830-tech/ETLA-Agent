@@ -18,6 +18,7 @@ from app.services.analysis.analyzer import (
     compute_deterministic_stats,
 )
 from app.services.analysis.executor import execute_readonly_query
+from app.services.audit import EVENT_ANALYSIS_BLOCKED, EVENT_ANALYSIS_FAILED, record_audit
 from app.services.endpoint_context import EndpointContext
 from app.services.llm import LLMClient, Message
 
@@ -134,8 +135,31 @@ def run_analysis_query(
     db.commit()
     db.refresh(record)
 
-    allowed_tables = {t for t in endpoint.table_names if t} or None
+    allowed_tables = {t.strip() for t in endpoint.table_names if t and t.strip()}
+    if not endpoint.profile_id or not allowed_tables:
+        reason = "L3 拦截：当前数据源缺少有效 MetadataProfile 或授权表白名单为空，拒绝执行分析查询"
+        record.status = AnalysisQueryStatus.BLOCKED
+        record.error = reason
+        record_audit(
+            db,
+            event_type=EVENT_ANALYSIS_BLOCKED,
+            actor=actor,
+            project_id=session.project_id,
+            payload={
+                "datasource_id": str(session.datasource_id),
+                "profile_id": endpoint.profile_id,
+                "violations": [reason],
+            },
+        )
+        db.commit()
+        db.refresh(record)
+        emit("blocked", {"error": record.error})
+        return record
+
     sensitivity_map = _column_sensitivity_map(endpoint)
+    default_schema = (
+        str(endpoint.config.get("schema") or endpoint.config.get("database") or "").strip() or None
+    )
 
     emit("generate_sql", {"message": "正在生成只读 SQL..."})
     try:
@@ -147,8 +171,20 @@ def run_analysis_query(
     except Exception as exc:  # noqa: BLE001
         record.status = AnalysisQueryStatus.FAILED
         record.error = f"NL2SQL 生成失败：{exc.__class__.__name__}"
+        record_audit(
+            db,
+            event_type=EVENT_ANALYSIS_FAILED,
+            actor=actor,
+            project_id=session.project_id,
+            payload={
+                "datasource_id": str(session.datasource_id),
+                "stage": "generate_sql",
+                "error_type": exc.__class__.__name__,
+            },
+        )
         db.commit()
         db.refresh(record)
+        emit("failed", {"error": record.error})
         return record
 
     sql = str(generated.get("sql") or "").strip()
@@ -166,6 +202,8 @@ def run_analysis_query(
                 max_rows=effective_max_rows,
                 timeout_seconds=effective_timeout,
                 run_explain=True,
+                datasource_type=endpoint.type,
+                default_schema=default_schema,
                 audit_db=db,
                 actor=actor,
                 project_id=session.project_id,
@@ -195,14 +233,24 @@ def run_analysis_query(
                 return record
             attempts += 1
             emit("repair_sql", {"attempt": attempts, "error": db_err[:200]})
-            repaired = llm.complete_json(
-                _build_sql_repair_messages(
-                    question=question,
-                    endpoint=endpoint,
-                    failed_sql=sql,
-                    db_error=db_err,
+            try:
+                repaired = llm.complete_json(
+                    _build_sql_repair_messages(
+                        question=question,
+                        endpoint=endpoint,
+                        failed_sql=sql,
+                        db_error=db_err,
+                    )
                 )
-            )
+            except Exception as repair_exc:  # noqa: BLE001
+                record.status = AnalysisQueryStatus.FAILED
+                record.generated_sql = sql
+                record.repair_attempts = attempts
+                record.error = f"SQL 自动纠错调用失败：{repair_exc.__class__.__name__}"
+                db.commit()
+                db.refresh(record)
+                emit("failed", {"error": record.error})
+                return record
             sql = str(repaired.get("sql") or "").strip()
             if repaired.get("chart_hint"):
                 chart_hint = str(repaired["chart_hint"]).strip()

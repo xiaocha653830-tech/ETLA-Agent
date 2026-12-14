@@ -1,4 +1,4 @@
-# 生产级 ETL-Agent 数据集成平台
+# 生产级 ETLA-Agent 双引擎数据集成与智能分析平台
 
 自然语言驱动 + 安全内核治理的 ETL 控制面平台。用户用自然语言描述集成需求，系统生成结构化作业方案；方案投产前经过确定性门禁、不可变版本冻结、双维度独立审批与单次授权；执行受预算监督，数据经质量分流后原子发布；全过程生成不可篡改的审计证据。
 
@@ -86,6 +86,8 @@ python -m app.scripts.seed    # 幂等；创建「演示项目」与五角色账
 
 统一口令 `Demo@12345`，账号为 `maker@example.com` / `checker.data@example.com` /
 `checker.security@example.com` / `operator@example.com` / `auditor@example.com`。
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI4YjY1ZjcyYi1hMjNkLTQ1OWUtODA3ZC00NGE3ZmYyZjdlYWYiLCJpYXQiOjE3OTYyODUzODEsImV4cCI6MTc5NjI4ODk4MX0.T-hX59qAHa9DlJVlQDUxGPoscjr6Dn4eat410k-9gnI
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI4YjY1ZjcyYi1hMjNkLTQ1OWUtODA3ZC00NGE3ZmYyZjdlYWYiLCJpYXQiOjE3OTYzNTQ0NDMsImV4cCI6MTc5NjM1ODA0M30.RycxZPfKSvWKriQ2uoLAFbdOIMmEQZ0E0NN0RlFY_jA
 
 **4. 起服务**
 

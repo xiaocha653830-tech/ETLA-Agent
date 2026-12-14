@@ -27,6 +27,7 @@ from app.models.datasource import (
     DatasourceType,
     MetadataProfile,
 )
+from app.models.etla_task import EtlaTask, EtlaTaskMode, EtlaTaskStatus
 from app.models.execution import (
     ExecutionRun,
     ExecutionRunStatus,
@@ -56,6 +57,9 @@ __all__ = [
     "Datasource",
     "DatasourceStatus",
     "DatasourceType",
+    "EtlaTask",
+    "EtlaTaskMode",
+    "EtlaTaskStatus",
     "ExecutionRun",
     "ExecutionRunStatus",
     "IntegrityStatus",

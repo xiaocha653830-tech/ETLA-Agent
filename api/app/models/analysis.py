@@ -40,6 +40,12 @@ class AnalysisSession(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
+    profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("metadata_profiles.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id"), nullable=False
     )
@@ -90,7 +96,11 @@ class AnalysisQuery(Base, TimestampMixin):
 
     question: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[AnalysisQueryStatus] = mapped_column(
-        Enum(AnalysisQueryStatus, name="analysis_query_status"),
+        Enum(
+            AnalysisQueryStatus,
+            name="analysis_query_status",
+            values_callable=lambda e: [item.value for item in e],
+        ),
         default=AnalysisQueryStatus.RUNNING,
         nullable=False,
     )

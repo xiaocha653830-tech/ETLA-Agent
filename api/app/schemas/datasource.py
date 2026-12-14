@@ -21,6 +21,14 @@ class DatasourceCreate(BaseModel):
     type: DatasourceType
     config: dict[str, Any] = Field(default_factory=dict)
     credential: dict[str, str] | None = None
+    # 可选独立只读数据库账号凭据（Analysis 引擎强制使用）
+    readonly_credential: dict[str, str] | None = None
+
+
+class ReadonlyCredentialUpdate(BaseModel):
+    """单独配置或轮转数据源的 Analysis 独立只读账号凭据。"""
+
+    readonly_credential: dict[str, str] = Field(min_length=1)
 
 
 class DatasourceOut(BaseModel):
@@ -36,6 +44,8 @@ class DatasourceOut(BaseModel):
     status: DatasourceStatus
     has_credential: bool
     credential_fingerprint: str | None
+    has_readonly_credential: bool = False
+    readonly_credential_fingerprint: str | None = None
     created_at: datetime
 
 

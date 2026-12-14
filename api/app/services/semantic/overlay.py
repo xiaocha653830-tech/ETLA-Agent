@@ -77,16 +77,46 @@ def _filter_safe_enum_values(
     return cleaned, False
 
 
+def extract_safe_enum_candidates_from_tables(
+    tables: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    """从 MetadataProfile 的 schema_json['tables'] 中仅提取 L1/L2 列的安全样本值。
+
+    L3 / L4 敏感列在此阶段即直接跳过，绝不进入后续值域候选。
+    """
+    candidates: dict[str, list[str]] = {}
+    for table in tables:
+        table_name = str(table.get("name") or "").strip()
+        if not table_name:
+            continue
+        for col in table.get("columns") or []:
+            col_name = str(col.get("name") or "").strip()
+            level = str(col.get("level") or "L2")
+            if not col_name or level in _FORBIDDEN_LEVELS:
+                continue
+            samples = [
+                str(v).strip()
+                for v in (col.get("samples") or [])
+                if v is not None and str(v).strip()
+            ]
+            if samples:
+                candidates[f"{table_name}.{col_name}"] = samples
+    return candidates
+
+
 def merge_profile_with_overlay(
     *,
     scope: MetadataScope,
     tables: list[dict[str, Any]],
     overlay: SemanticOverlay | None = None,
     raw_enum_by_column: dict[str, list[str]] | None = None,
+    auto_sync_safe_enums: bool = False,
 ) -> MergeReport:
     """将 ``MetadataProfile.schema_json["tables"]`` 与可选 ``SemanticOverlay`` 合并。
 
     :param raw_enum_by_column: 可选的 ``{"table.column": [distinct_values]}`` 安全枚举候选
+    :param auto_sync_safe_enums: 为 True 时，即使未显式配置 YAML overlay.sync，
+        也自动对 L1/L2 列传入的安全样本值做二次 PII 复核并写入 safe_enum_values
     """
     overlay_tables: dict[str, TableOverlay] = {}
     if overlay is not None:
@@ -96,7 +126,10 @@ def merge_profile_with_overlay(
     docs: list[UnifiedColumnDoc] = []
     orphaned_columns: list[str] = []
     pii_blocked_columns: list[str] = []
-    enum_source = raw_enum_by_column or {}
+    enum_source = dict(raw_enum_by_column or {})
+    if auto_sync_safe_enums:
+        for k, vals in extract_safe_enum_candidates_from_tables(tables).items():
+            enum_source.setdefault(k, vals)
 
     for table in tables:
         table_name = str(table.get("name") or "").strip()
@@ -128,7 +161,11 @@ def merge_profile_with_overlay(
             )
             aliases = list(dict.fromkeys(c_overlay.alias)) if c_overlay else []
             role = c_overlay.role if c_overlay else None
-            sync_requested = bool(c_overlay.sync) if c_overlay else False
+            sync_requested = (
+                bool(c_overlay.sync) if c_overlay is not None else auto_sync_safe_enums
+            )
+            if auto_sync_safe_enums and c_overlay is not None and not c_overlay.sync:
+                sync_requested = True
 
             key = f"{table_name}.{col_name}"
             safe_enums, blocked = _filter_safe_enum_values(

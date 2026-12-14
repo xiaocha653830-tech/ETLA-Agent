@@ -1,5 +1,5 @@
 # ============================================================
-# ETL-Agent 控制面基础设施
+# ETLA-Agent 控制面基础设施
 # 依据：SPEC-ETL-Agent-v1.0 §4 部署拓扑（Docker Compose 单机）
 #
 # T-01 范围：起 PostgreSQL / Redis / Vault 三个基础服务。
@@ -20,7 +20,7 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-    healthcheck:
+    healthcheck: 
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-etl} -d ${POSTGRES_DB:-etl_agent}"]
       interval: 10s
       timeout: 5s

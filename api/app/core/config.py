@@ -14,7 +14,7 @@ class Settings(BaseSettings):
 
     # ---- 应用 ----
     app_env: str = "dev"
-    app_name: str = "ETL-Agent"
+    app_name: str = "ETLA-Agent"
     # 会话签名密钥：HS256 要求密钥 ≥ 32 字节（RFC 7518 §3.2）。
     # 此处仅为开发占位值，生产环境必须替换（见下方 _validate_secret_key）。
     app_secret_key: str = "dev-only-change-me-please-32bytes-min"
@@ -119,10 +119,16 @@ class Settings(BaseSettings):
     audit_verify_batch_size: int = 500
     audit_verify_max_failures: int = 50
 
-    # ---- ETLA 语义知识库与智能分析（默认关闭/受限，不依赖外部集群即可离线运行）----
-    semantic_knowledge_enabled: bool = False
+    # ---- ETLA 语义知识库与智能分析（默认内存同构后端，支持 http/openai_compat 对接外部集群）----
+    semantic_knowledge_enabled: bool = True
+    semantic_store_backend: Literal["memory", "http"] = "memory"
     qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_collection: str = "etl_columns_v1"
     es_url: str = "http://127.0.0.1:9200"
+    es_value_index: str = "etl_value_catalog_v1"
+    embedding_backend: Literal["fake", "openai_compat"] = "fake"
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
     embedding_model: str = "bge-m3"
     embedding_dim: int = 1024
     semantic_timeout_seconds: float = 2.0

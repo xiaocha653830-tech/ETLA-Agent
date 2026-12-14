@@ -1,5 +1,5 @@
-import { query, request } from './client'
-import type { User, Project, Member, Role, Datasource, Profile, Generation, VersionSummary, Version, VersionDiff, QualityRule, PreparationSummary, Preparation, Run, RollbackResult, DiagnosisResult, ApplyRecoveryResult, AnalysisSession, AnalysisQuery, Operator, OperatorDetail, AuditRecordPage, AuditVerification } from '../types'
+import { query, request, streamSse, type SseEventFrame } from './client'
+import type { User, Project, Member, Role, Datasource, Profile, Generation, VersionSummary, Version, VersionDiff, QualityRule, PreparationSummary, Preparation, Run, RollbackResult, DiagnosisResult, ApplyRecoveryResult, AnalysisSession, AnalysisQuery, AnalysisEvidenceContext, EtlaTask, Operator, OperatorDetail, AuditRecordPage, AuditVerification } from '../types'
 
 const id = encodeURIComponent
 const list = (projectId: string, extra: Record<string, string | undefined> = {}) => query({ project_id: projectId, ...extra })
@@ -20,7 +20,7 @@ export const api = {
   profiles: (source: string, signal?: AbortSignal) => request<Profile[]>(`/datasources/${id(source)}/profiles`, { signal }),
   generations: (project: string, signal?: AbortSignal) => request<Generation[]>(`/pipelines?${list(project)}`, { signal }),
   generation: (run: string, signal?: AbortSignal) => request<Generation>(`/pipelines/${id(run)}`, { signal }),
-  generate: (body: { project_id: string; requirement: string; source_datasource_id: string; target_datasource_id: string }) => request<Generation>('/pipelines/generate', { method: 'POST', body, timeout: 180_000 }),
+  generate: (body: { project_id: string; requirement: string; source_datasource_id: string; target_datasource_id: string; analysis_context?: AnalysisEvidenceContext | null }) => request<Generation>('/pipelines/generate', { method: 'POST', body, timeout: 180_000 }),
   resume: (run: string, answers: Record<string, string>) => request<Generation>(`/pipelines/${id(run)}/resume`, { method: 'POST', body: { answers }, timeout: 180_000 }),
   versions: (project: string, signal?: AbortSignal) => request<VersionSummary[]>(`/versions?${list(project)}`, { signal }),
   version: (version: string, signal?: AbortSignal) => request<Version>(`/versions/${id(version)}`, { signal }),
@@ -46,5 +46,11 @@ export const api = {
   analysisSessions: (project: string, signal?: AbortSignal) => request<AnalysisSession[]>(`/analysis/sessions?${list(project)}`, { signal }),
   createAnalysisSession: (body: { project_id: string; datasource_id: string; title: string }) => request<AnalysisSession>('/analysis/sessions', { method: 'POST', body }),
   analysisQueries: (session: string, signal?: AbortSignal) => request<AnalysisQuery[]>(`/analysis/sessions/${id(session)}/queries`, { signal }),
+  analysisQuery: (queryId: string, signal?: AbortSignal) => request<AnalysisQuery>(`/analysis/queries/${id(queryId)}`, { signal }),
   runAnalysisQuery: (session: string, question: string) => request<AnalysisQuery>(`/analysis/sessions/${id(session)}/query`, { method: 'POST', body: { question }, timeout: 180_000 }),
+  runAnalysisQueryStream: (session: string, question: string, onEvent: (frame: SseEventFrame) => void, signal?: AbortSignal) => streamSse(`/analysis/sessions/${id(session)}/query/stream`, { question }, onEvent, { signal }),
+  orchestratorTasks: (project: string, signal?: AbortSignal) => request<EtlaTask[]>(`/orchestrator/tasks?${list(project)}`, { signal }),
+  createOrchestratorTask: (body: { project_id: string; user_prompt: string; mode?: 'auto' | 'analysis' | 'migration' | 'hybrid'; source_datasource_id?: string; target_datasource_id?: string; analysis_question?: string }) => request<EtlaTask>('/orchestrator/tasks', { method: 'POST', body, timeout: 180_000 }),
+  confirmHybridMigration: (taskId: string, body: { requirement?: string; target_datasource_id?: string }) => request<EtlaTask>(`/orchestrator/tasks/${id(taskId)}/confirm-migration`, { method: 'POST', body, timeout: 180_000 }),
+  reconcileHybridTask: (taskId: string, body: { execution_run_id?: string; target_question?: string }) => request<EtlaTask>(`/orchestrator/tasks/${id(taskId)}/reconcile`, { method: 'POST', body, timeout: 180_000 }),
 }

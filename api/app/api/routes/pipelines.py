@@ -16,12 +16,15 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentUser, DbSession, ensure_role, require_project_member
 from app.api.routes.datasources import authorized_datasource
+from app.core.config import settings
 from app.core.errors import AppError, ModelUnavailable, ResourceConflict, ResourceNotFound
+from app.models.analysis import AnalysisQuery, AnalysisSession
 from app.models.datasource import Datasource, MetadataProfile
 from app.models.identity import Membership, User, UserRole
 from app.models.pipeline import PipelineRun, PipelineRunStatus
 from app.models.version import PipelineVersion
 from app.schemas.pipeline import (
+    AnalysisEvidenceContext,
     ClarificationQuestion,
     ConfigCandidate,
     EtlPlan,
@@ -39,6 +42,7 @@ from app.services.orchestrator import (
     build_initial_state,
     get_checkpointer,
 )
+from app.services.semantic import get_semantic_runtime, resolve_project_tenant_id
 from app.services.versioning import create_draft
 
 logger = logging.getLogger(__name__)
@@ -168,7 +172,7 @@ def _run_graph(
 ) -> GenerationResult:
     """执行状态机 → 落库 → 必要时建草稿；异常一律收敛为 ``failed``。"""
     try:
-        snapshot = _invoke_graph(run.id, state, resume_value=resume_value)
+        snapshot = _invoke_graph(db, run, state, resume_value=resume_value)
     except Exception as exc:  # noqa: BLE001 —— 任何异常都不允许留下 running 悬挂态
         _fail_run(db, run, exc)
         if isinstance(exc, AppError):
@@ -202,15 +206,45 @@ def _thread_config(run_id: uuid.UUID) -> dict[str, Any]:
 
 
 def _invoke_graph(
-    run_id: uuid.UUID,
+    db: Session,
+    run: PipelineRun,
     state: dict[str, Any] | None = None,
     *,
     resume_value: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from langgraph.types import Command
 
-    graph = build_generation_graph(get_llm_client(), get_checkpointer())
-    config = _thread_config(run_id)
+    semantic_kwargs: dict[str, Any] = {}
+    if settings.semantic_knowledge_enabled:
+        runtime = get_semantic_runtime()
+        tenant_id = resolve_project_tenant_id(db, run.project_id)
+        source_overlay = runtime.get_overlay(run.project_id, run.source_datasource_id)
+        target_overlay = runtime.get_overlay(run.project_id, run.target_datasource_id)
+
+        # 确保目标端 Profile 已建立语义向量与安全值域索引，避免冷启动检索空命中
+        tgt_meta = (state or {}).get("target_meta") or {}
+        if tgt_meta.get("tables"):
+            runtime.ensure_profile_indexed(
+                tenant_id=tenant_id,
+                project_id=run.project_id,
+                datasource_id=run.target_datasource_id,
+                profile_id=tgt_meta.get("profile_id") or "latest",
+                engine=str(tgt_meta.get("type") or "unknown"),
+                tables=tgt_meta.get("tables") or [],
+            )
+
+        semantic_kwargs = {
+            "semantic_retriever": runtime.retriever,
+            "source_overlay": source_overlay,
+            "target_overlay": target_overlay,
+            "tenant_id": tenant_id,
+            "project_id": str(run.project_id),
+        }
+
+    graph = build_generation_graph(
+        get_llm_client(), get_checkpointer(), **semantic_kwargs
+    )
+    config = _thread_config(run.id)
     if resume_value is not None:
         return graph.invoke(Command(resume=resume_value), config)
     return graph.invoke(state or {}, config)
@@ -295,6 +329,8 @@ def _build_result(run: PipelineRun, state: dict[str, Any]) -> GenerationResult:
         repair_attempts=int(state.get("repair_attempts") or 0),
         repair_history=repair_history,
         tool_trace=tool_trace,
+        semantic_retrieval_used=bool(state.get("semantic_retrieval_used", False)),
+        semantic_candidate_count=int(state.get("semantic_candidate_count") or 0),
     )
 
 
@@ -344,11 +380,62 @@ def _result_from_run(run: PipelineRun) -> GenerationResult:
 # --------------------------------------------------------------------------
 
 
+def _build_verified_analysis_evidence_text(
+    db: Session,
+    project_id: uuid.UUID,
+    ctx: AnalysisEvidenceContext | None,
+) -> str:
+    """校验并渲染来自 Analysis Engine 的只读规划证据（绝不信任跨项目伪造 ID）。"""
+    if ctx is None:
+        return ""
+
+    verified_question = ctx.question.strip()
+    verified_sql = (ctx.generated_sql or "").strip()
+    verified_summary = (ctx.insight_summary or "").strip()
+    verified_row_count = ctx.row_count
+    verified_stats = ctx.stats
+    verified_masked = list(ctx.masked_columns)
+
+    if ctx.session_id is not None:
+        sess = db.get(AnalysisSession, ctx.session_id)
+        if sess is None or sess.project_id != project_id:
+            raise ResourceNotFound("关联的分析会话不存在或不属于当前项目")
+    if ctx.query_id is not None:
+        q = db.get(AnalysisQuery, ctx.query_id)
+        if q is None or q.project_id != project_id:
+            raise ResourceNotFound("关联的分析查询记录不存在或不属于当前项目")
+        if ctx.session_id is not None and q.session_id != ctx.session_id:
+            raise ResourceConflict("分析查询记录与指定分析会话不匹配")
+        verified_question = q.question
+        verified_sql = (q.generated_sql or "").strip()
+        verified_summary = (q.insight_summary or "").strip()
+        verified_row_count = q.row_count
+        verified_stats = q.stats
+        verified_masked = list(q.masked_columns or [])
+
+    lines = [
+        "【前置 Analysis 只读分析证据（仅作为迁移规划参考，不代表直接写入授权）】",
+    ]
+    if verified_question:
+        lines.append(f"- 分析问题：{verified_question}")
+    if verified_summary:
+        lines.append(f"- 分析结论：{verified_summary}")
+    if verified_sql:
+        lines.append(f"- 已验证只读 SQL：{verified_sql}")
+    if verified_row_count:
+        lines.append(f"- 样本统计行数：{verified_row_count}")
+    if verified_stats:
+        lines.append(f"- 统计摘要：{verified_stats}")
+    if verified_masked:
+        lines.append(f"- 命中敏感脱敏列：{', '.join(verified_masked)}")
+    return "\n".join(lines)
+
+
 @router.post("/generate", response_model=GenerationResult, status_code=status.HTTP_201_CREATED)
 def generate(
     payload: GenerateRequest, user: CurrentUser, db: DbSession
 ) -> GenerationResult:
-    """API-03：提交自然语言需求（FR-08）。
+    """API-03：提交自然语言需求（FR-08），支持携带经服务端校验的 Analysis 只读证据。
 
     可能直接产出方案，也可能返回「澄清中断」——前端按 ``status`` 分支。
     """
@@ -357,6 +444,9 @@ def generate(
 
     source = build_endpoint(db, payload.source_datasource_id, user)
     target = build_endpoint(db, payload.target_datasource_id, user)
+    analysis_evidence_text = _build_verified_analysis_evidence_text(
+        db, payload.project_id, payload.analysis_context
+    )
 
     run = PipelineRun(
         project_id=payload.project_id,
@@ -375,6 +465,7 @@ def generate(
         requirement=payload.requirement,
         source=source,
         target=target,
+        analysis_evidence_text=analysis_evidence_text,
     )
     return _run_graph(db, run, user, state=state)
 

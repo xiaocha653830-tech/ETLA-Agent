@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import CurrentUser, DbSession, ensure_role, require_project_member
+from app.core.config import settings
 from app.core.errors import AppError, DatasourceUnreachable, ResourceNotFound
 from app.models.datasource import Datasource, DatasourceStatus, MetadataProfile
 from app.models.identity import Membership, User, UserRole
@@ -23,6 +24,7 @@ from app.schemas.datasource import (
     DatasourceCreate,
     DatasourceOut,
     MetadataProfileOut,
+    ReadonlyCredentialUpdate,
 )
 from app.services.credentials import CredentialService, get_credential_service
 from app.services.datasource import (
@@ -31,6 +33,11 @@ from app.services.datasource import (
     build_engine,
     profile_datasource,
     test_connection,
+)
+from app.services.semantic import (
+    SemanticOverlay,
+    get_semantic_runtime,
+    resolve_project_tenant_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,6 +96,14 @@ def create_datasource(
             payload.credential, name=f"ds-{uuid.uuid4()}"
         )
 
+    readonly_credential_ref: str | None = None
+    readonly_fingerprint: str | None = None
+    if payload.readonly_credential:
+        readonly_fingerprint = CredentialService.fingerprint(payload.readonly_credential)
+        readonly_credential_ref = credentials.issue_ref(
+            payload.readonly_credential, name=f"ds-ro-{uuid.uuid4()}"
+        )
+
     datasource = Datasource(
         project_id=payload.project_id,
         name=payload.name,
@@ -96,6 +111,8 @@ def create_datasource(
         config=payload.config,
         credential_ref=credential_ref,
         credential_fingerprint=fingerprint,
+        readonly_credential_ref=readonly_credential_ref,
+        readonly_credential_fingerprint=readonly_fingerprint,
     )
     db.add(datasource)
     db.commit()
@@ -123,6 +140,29 @@ def get_datasource(
     datasource_id: uuid.UUID, user: CurrentUser, db: DbSession
 ) -> Datasource:
     datasource, _ = authorized_datasource(db, datasource_id, user)
+    return datasource
+
+
+@router.put("/{datasource_id}/readonly-credential", response_model=DatasourceOut)
+def update_readonly_credential(
+    datasource_id: uuid.UUID,
+    payload: ReadonlyCredentialUpdate,
+    user: CurrentUser,
+    db: DbSession,
+    credentials: Credentials,
+) -> Datasource:
+    """配置或轮转数据源的 Analysis 独立只读账号凭据（仅 MAKER 可操作）。"""
+    datasource, membership = authorized_datasource(db, datasource_id, user)
+    ensure_role(membership, UserRole.MAKER)
+
+    datasource.readonly_credential_fingerprint = CredentialService.fingerprint(
+        payload.readonly_credential
+    )
+    datasource.readonly_credential_ref = credentials.issue_ref(
+        payload.readonly_credential, name=f"ds-ro-{uuid.uuid4()}"
+    )
+    db.commit()
+    db.refresh(datasource)
     return datasource
 
 
@@ -189,6 +229,13 @@ def profile(
     finally:
         engine.dispose()
 
+    prev_profile = db.scalar(
+        select(MetadataProfile)
+        .where(MetadataProfile.datasource_id == datasource.id)
+        .order_by(MetadataProfile.sampled_at.desc(), MetadataProfile.created_at.desc())
+        .limit(1)
+    )
+
     profile_record = MetadataProfile(
         datasource_id=datasource.id,
         schema_json=result.to_schema_json(),
@@ -200,6 +247,20 @@ def profile(
     datasource.status = DatasourceStatus.PROFILED
     db.commit()
     db.refresh(profile_record)
+
+    # 触发 Data Intelligence 语义索引构建 / 增量更新（外部故障时平滑降级）
+    if settings.semantic_knowledge_enabled:
+        tenant_id = resolve_project_tenant_id(db, datasource.project_id)
+        get_semantic_runtime().index_profile(
+            tenant_id=tenant_id,
+            project_id=datasource.project_id,
+            datasource_id=datasource.id,
+            profile_id=profile_record.id,
+            engine=datasource.type.value,
+            tables=(profile_record.schema_json or {}).get("tables") or [],
+            previous_profile_id=prev_profile.id if prev_profile else None,
+        )
+
     return profile_record
 
 
@@ -215,3 +276,76 @@ def list_profiles(
         .order_by(MetadataProfile.sampled_at.desc())
     )
     return list(db.scalars(stmt))
+
+
+@router.put("/{datasource_id}/semantic-overlay")
+def upsert_semantic_overlay(
+    datasource_id: uuid.UUID,
+    payload: SemanticOverlay,
+    user: CurrentUser,
+    db: DbSession,
+) -> dict[str, object]:
+    """维护数据源业务语义词典并立即对最新 MetadataProfile 执行增量重索引。"""
+    datasource, membership = authorized_datasource(db, datasource_id, user)
+    ensure_role(membership, UserRole.MAKER)
+
+    runtime = get_semantic_runtime()
+    runtime.set_overlay(datasource.project_id, datasource.id, payload)
+
+    latest = db.scalar(
+        select(MetadataProfile)
+        .where(MetadataProfile.datasource_id == datasource.id)
+        .order_by(MetadataProfile.sampled_at.desc(), MetadataProfile.created_at.desc())
+        .limit(1)
+    )
+    summary_dict: dict[str, object] | None = None
+    if latest is not None and settings.semantic_knowledge_enabled:
+        tenant_id = resolve_project_tenant_id(db, datasource.project_id)
+        summary = runtime.index_profile(
+            tenant_id=tenant_id,
+            project_id=datasource.project_id,
+            datasource_id=datasource.id,
+            profile_id=latest.id,
+            engine=datasource.type.value,
+            tables=(latest.schema_json or {}).get("tables") or [],
+            overlay=payload,
+        )
+        summary_dict = {
+            "profile_id": summary.profile_id,
+            "indexed_columns": summary.indexed_columns,
+            "indexed_vectors": summary.indexed_vectors,
+            "indexed_values": summary.indexed_values,
+            "pii_blocked_columns": summary.pii_blocked_columns,
+            "degraded": summary.degraded,
+        }
+    return {
+        "datasource_id": str(datasource.id),
+        "tables_configured": len(payload.tables),
+        "metrics_configured": len(payload.metrics),
+        "index_summary": summary_dict,
+    }
+
+
+@router.delete("/{datasource_id}/profiles/{profile_id}/semantic-index")
+def delete_profile_semantic_index(
+    datasource_id: uuid.UUID,
+    profile_id: uuid.UUID,
+    user: CurrentUser,
+    db: DbSession,
+) -> dict[str, object]:
+    """按租户/项目/数据源/Profile 四维作用域删除指定版本的语义索引。"""
+    datasource, membership = authorized_datasource(db, datasource_id, user)
+    ensure_role(membership, UserRole.MAKER)
+
+    tenant_id = resolve_project_tenant_id(db, datasource.project_id)
+    del_vec, del_val = get_semantic_runtime().delete_profile_index(
+        tenant_id=tenant_id,
+        project_id=datasource.project_id,
+        datasource_id=datasource.id,
+        profile_id=profile_id,
+    )
+    return {
+        "profile_id": str(profile_id),
+        "deleted_vectors": del_vec,
+        "deleted_values": del_val,
+    }

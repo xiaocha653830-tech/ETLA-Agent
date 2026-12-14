@@ -141,13 +141,28 @@ class GenerationStatus(enum.StrEnum):
     FAILED = "failed"
 
 
+class AnalysisEvidenceContext(BaseModel):
+    """Analysis Engine 传递给 ETL Engine 的结构化只读证据（禁止直接触发数据写入）。"""
+
+    session_id: uuid.UUID | None = None
+    query_id: uuid.UUID | None = None
+    datasource_id: uuid.UUID | None = None
+    question: str = Field(default="", max_length=2000)
+    generated_sql: str | None = Field(default=None, max_length=4000)
+    insight_summary: str | None = Field(default=None, max_length=2000)
+    row_count: int = 0
+    stats: dict[str, Any] | None = None
+    masked_columns: list[str] = Field(default_factory=list)
+
+
 class GenerateRequest(BaseModel):
-    """API-03 提交自然语言需求。"""
+    """API-03 提交自然语言需求（支持可选 Analysis 结构化只读证据）。"""
 
     project_id: uuid.UUID
     requirement: str = Field(min_length=1, max_length=4000)
     source_datasource_id: uuid.UUID
     target_datasource_id: uuid.UUID
+    analysis_context: AnalysisEvidenceContext | None = None
 
 
 class ResumeRequest(BaseModel):
@@ -195,6 +210,9 @@ class GenerationResult(BaseModel):
     repair_attempts: int = 0
     repair_history: list[RepairAttemptOut] = Field(default_factory=list)
     tool_trace: list[ToolTraceOut] = Field(default_factory=list)
+    # Data Intelligence 语义检索观测指标
+    semantic_retrieval_used: bool = False
+    semantic_candidate_count: int = 0
 
 
 class PipelineRunOut(BaseModel):

@@ -1,4 +1,4 @@
-"""ETLA P2：Analysis 智能问数引擎、EXPLAIN 纠错、ChartSpec 与 SSE 流式接口测试。"""
+"""ETLA P0/P2：Analysis 智能问数安全边界、Profile 校验、独立只读凭据与 SSE 测试。"""
 
 import json
 import uuid
@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import StaticPool
 
+from app.core.errors import PermissionDenied
 from app.models.datasource import MetadataProfile
 from app.services.llm import FakeLLMClient
 
@@ -15,6 +16,7 @@ from app.services.llm import FakeLLMClient
 @pytest.fixture()
 def analysis_world(client: TestClient, session_factory, auth_headers):
     headers = auth_headers("maker@example.com")
+    other_headers = auth_headers("intruder@example.com")
     project = client.post("/api/v1/projects", json={"name": "分析项目"}, headers=headers).json()
     ds = client.post(
         "/api/v1/datasources",
@@ -23,33 +25,35 @@ def analysis_world(client: TestClient, session_factory, auth_headers):
             "name": "销售数仓",
             "type": "mysql",
             "config": {"host": "127.0.0.1", "database": "dw"},
+            "credential": {"username": "etl_writer", "password": "writer_secret"},
+            "readonly_credential": {"username": "ro_analyst", "password": "ro_secret"},
         },
         headers=headers,
     ).json()
 
     with session_factory() as db:
-        db.add(
-            MetadataProfile(
-                datasource_id=uuid.UUID(ds["id"]),
-                schema_json={
-                    "tables": [
-                        {
-                            "name": "sales",
-                            "max_level": "L3",
-                            "columns": [
-                                {"name": "region", "type": "VARCHAR(32)", "level": "L2"},
-                                {"name": "amount", "type": "DECIMAL(10,2)", "level": "L2"},
-                                {"name": "user_phone", "type": "VARCHAR(20)", "level": "L3"},
-                            ],
-                        }
-                    ]
-                },
-                sensitivity_tags={},
-                max_level="L3",
-                tables_scanned=1,
-            )
+        profile = MetadataProfile(
+            datasource_id=uuid.UUID(ds["id"]),
+            schema_json={
+                "tables": [
+                    {
+                        "name": "sales",
+                        "max_level": "L3",
+                        "columns": [
+                            {"name": "region", "type": "VARCHAR(32)", "level": "L2"},
+                            {"name": "amount", "type": "DECIMAL(10,2)", "level": "L2"},
+                            {"name": "user_phone", "type": "VARCHAR(20)", "level": "L3"},
+                        ],
+                    }
+                ]
+            },
+            sensitivity_tags={},
+            max_level="L3",
+            tables_scanned=1,
         )
+        db.add(profile)
         db.commit()
+        profile_id = str(profile.id)
 
     # 共享内存 SQLite 作为离线数仓替身
     dw_engine = create_engine(
@@ -58,11 +62,7 @@ def analysis_world(client: TestClient, session_factory, auth_headers):
         poolclass=StaticPool,
     )
     with dw_engine.begin() as conn:
-        conn.execute(
-            text(
-                "CREATE TABLE sales (region TEXT, amount REAL, user_phone TEXT)"
-            )
-        )
+        conn.execute(text("CREATE TABLE sales (region TEXT, amount REAL, user_phone TEXT)"))
         conn.execute(
             text(
                 "INSERT INTO sales VALUES "
@@ -74,8 +74,10 @@ def analysis_world(client: TestClient, session_factory, auth_headers):
 
     yield {
         "headers": headers,
+        "other_headers": other_headers,
         "project_id": project["id"],
         "datasource_id": ds["id"],
+        "profile_id": profile_id,
         "dw_engine": dw_engine,
     }
     dw_engine.dispose()
@@ -85,7 +87,7 @@ def _install_stubs(monkeypatch, dw_engine, responses: list[str]):
     from app.api.routes import analysis as route
 
     monkeypatch.setattr(route, "get_llm_client", lambda: FakeLLMClient(responses))
-    # 防止 route 内部 finally 把共享测试引擎 dispose 掉
+
     class _NoCloseEngineProxy:
         def __getattr__(self, item):
             return getattr(dw_engine, item)
@@ -109,6 +111,7 @@ def test_analysis_happy_path_stats_chart_and_sse(
         headers=analysis_world["headers"],
     )
     assert sess.status_code == 201, sess.text
+    assert sess.json()["profile_id"] == analysis_world["profile_id"]
     session_id = sess.json()["id"]
 
     nl2sql_ok = json.dumps(
@@ -147,6 +150,7 @@ def test_analysis_happy_path_stats_chart_and_sse(
     assert stream_resp.status_code == 200
     assert "\n\n" in stream_resp.text
     assert "/n/n" not in stream_resp.text
+    assert "event: generate_sql" in stream_resp.text
     assert "event: result" in stream_resp.text
 
 
@@ -214,7 +218,92 @@ def test_analysis_blocks_malicious_sql_without_retry(
     assert "拦截" in body["error"]
 
 
-def test_open_readonly_engine_resolves_credential_via_credential_service(
+def test_create_session_requires_valid_metadata_profile(
+    client: TestClient, auth_headers
+):
+    headers = auth_headers("noprofile@example.com")
+    project = client.post(
+        "/api/v1/projects", json={"name": "无Profile项目"}, headers=headers
+    ).json()
+    ds = client.post(
+        "/api/v1/datasources",
+        json={
+            "project_id": project["id"],
+            "name": "未探查库",
+            "type": "mysql",
+            "config": {"host": "127.0.0.1", "database": "dw"},
+        },
+        headers=headers,
+    ).json()
+
+    resp = client.post(
+        "/api/v1/analysis/sessions",
+        json={"project_id": project["id"], "datasource_id": ds["id"]},
+        headers=headers,
+    )
+    assert resp.status_code == 409
+    assert "MetadataProfile" in resp.json()["message"]
+
+
+def test_query_revalidates_profile_version_and_cross_tenant_access(
+    client: TestClient, analysis_world, session_factory, monkeypatch
+):
+    sess_id = client.post(
+        "/api/v1/analysis/sessions",
+        json={
+            "project_id": analysis_world["project_id"],
+            "datasource_id": analysis_world["datasource_id"],
+        },
+        headers=analysis_world["headers"],
+    ).json()["id"]
+
+    # 1) 跨租户/非项目成员越权访问必须被 403 拒绝
+    forbidden = client.post(
+        f"/api/v1/analysis/sessions/{sess_id}/query",
+        json={"question": "偷看销售额"},
+        headers=analysis_world["other_headers"],
+    )
+    assert forbidden.status_code == 403
+
+    # 2) 数据源产生新版 MetadataProfile 后，旧会话查询必须被拒绝（防止沿用过期表白名单）
+    from datetime import UTC, datetime, timedelta
+
+    with session_factory() as db:
+        db.add(
+            MetadataProfile(
+                datasource_id=uuid.UUID(analysis_world["datasource_id"]),
+                schema_json={
+                    "tables": [
+                        {
+                            "name": "sales_v2",
+                            "max_level": "L2",
+                            "columns": [{"name": "region", "type": "VARCHAR(32)", "level": "L2"}],
+                        }
+                    ]
+                },
+                sensitivity_tags={},
+                max_level="L2",
+                tables_scanned=1,
+                sampled_at=datetime.now(UTC) + timedelta(seconds=10),
+            )
+        )
+        db.commit()
+
+    _install_stubs(
+        monkeypatch,
+        analysis_world["dw_engine"],
+        [json.dumps({"sql": "SELECT region FROM sales"})],
+    )
+    stale = client.post(
+        f"/api/v1/analysis/sessions/{sess_id}/query",
+        json={"question": "旧会话查询"},
+        headers=analysis_world["headers"],
+    )
+    assert stale.status_code == 409
+    assert "版本已更新" in stale.json()["message"]
+
+
+def test_open_readonly_engine_enforces_dedicated_readonly_credential(
     tmp_path, monkeypatch
 ):
     from app.api.routes import analysis as route
@@ -224,19 +313,52 @@ def test_open_readonly_engine_resolves_credential_via_credential_service(
     cred_svc = CredentialService(
         LocalSecretProvider(tmp_path / "secrets.enc", "test-secret-key-at-least-32-bytes")
     )
-    ref = cred_svc.issue_ref({"username": "ro_user", "password": "ro_password"})
+    write_cred = {"username": "etl_writer", "password": "write_password"}
+    ro_cred = {"username": "ro_user", "password": "ro_password"}
+    write_ref = cred_svc.issue_ref(write_cred)
+    ro_ref = cred_svc.issue_ref(ro_cred)
     captured: list = []
 
     monkeypatch.setattr(route, "get_credential_service", lambda: cred_svc)
     monkeypatch.setattr(route, "build_engine", lambda spec: captured.append(spec) or "engine")
 
-    ds = Datasource(
+    # 1) 未配置独立只读账号时必须 fail-closed 拒绝
+    ds_no_ro = Datasource(
+        project_id=uuid.uuid4(),
+        name="仅有主账号",
+        type=DatasourceType.MYSQL,
+        config={"host": "127.0.0.1", "port": 3306, "database": "demo"},
+        credential_ref=write_ref,
+        credential_fingerprint=CredentialService.fingerprint(write_cred),
+    )
+    with pytest.raises(PermissionDenied, match="独立只读数据库账号"):
+        route.open_readonly_engine(ds_no_ro)
+
+    # 2) 只读账号与主账号指纹相同时必须拒绝
+    ds_same = Datasource(
+        project_id=uuid.uuid4(),
+        name="复用主账号",
+        type=DatasourceType.MYSQL,
+        config={"host": "127.0.0.1", "port": 3306, "database": "demo"},
+        credential_ref=write_ref,
+        credential_fingerprint=CredentialService.fingerprint(write_cred),
+        readonly_credential_ref=write_ref,
+        readonly_credential_fingerprint=CredentialService.fingerprint(write_cred),
+    )
+    with pytest.raises(PermissionDenied, match="不得与数据源主凭据相同"):
+        route.open_readonly_engine(ds_same)
+
+    # 3) 配置独立只读账号时正常使用只读凭据
+    ds_ro = Datasource(
         project_id=uuid.uuid4(),
         name="MySQL 只读源",
         type=DatasourceType.MYSQL,
         config={"host": "127.0.0.1", "port": 3306, "database": "demo"},
-        credential_ref=ref,
+        credential_ref=write_ref,
+        credential_fingerprint=CredentialService.fingerprint(write_cred),
+        readonly_credential_ref=ro_ref,
+        readonly_credential_fingerprint=CredentialService.fingerprint(ro_cred),
     )
-    assert route.open_readonly_engine(ds) == "engine"
+    assert route.open_readonly_engine(ds_ro) == "engine"
     assert len(captured) == 1
-    assert captured[0].secret == {"username": "ro_user", "password": "ro_password"}
+    assert captured[0].secret == ro_cred

@@ -33,7 +33,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     }
     throw new ApiError('无法连接服务，请检查后端地址与服务状态。', 0, 'NETWORK_ERROR')
   } finally {
-    window.clearTimeout(timer)
+    globalThis.clearTimeout(timer)
     options.signal?.removeEventListener('abort', abort)
   }
 }
@@ -71,3 +71,93 @@ export async function download(path: string, fallbackName: string): Promise<void
 }
 
 export const errorMessage = (error: unknown) => error instanceof Error ? error.message : '操作未完成，请重试。'
+
+export interface SseEventFrame { event: string; data: unknown }
+
+/** 解析标准 \n\n 分隔的 SSE 缓冲区，返回完整帧与剩余未完整字节。 */
+export function parseSseBuffer(buffer: string): { frames: SseEventFrame[]; rest: string } {
+  const normalized = buffer.replace(/\r\n/g, '\n')
+  const parts = normalized.split('\n\n')
+  const rest = parts.pop() ?? ''
+  const frames: SseEventFrame[] = []
+  for (const rawBlock of parts) {
+    if (!rawBlock.trim()) continue
+    let event = 'message'
+    const dataLines: string[] = []
+    for (const line of rawBlock.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+    }
+    if (!dataLines.length) continue
+    const rawData = dataLines.join('\n')
+    try {
+      frames.push({ event, data: JSON.parse(rawData) })
+    } catch {
+      frames.push({ event, data: rawData })
+    }
+  }
+  return { frames, rest }
+}
+
+/** 消费带鉴权的 POST SSE 流（逐帧回调，绝不等待全量结束才展示进度）。 */
+export async function streamSse(
+  path: string,
+  body: unknown,
+  onEvent: (frame: SseEventFrame) => void,
+  options: { signal?: AbortSignal; timeout?: number } = {},
+): Promise<void> {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  options.signal?.addEventListener('abort', abort, { once: true })
+  if (options.signal?.aborted) controller.abort()
+  const timer = globalThis.setTimeout(abort, options.timeout ?? 180_000)
+  const token = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(TOKEN_KEY) : null
+  try {
+    const response = await fetch(`/api/v1${path}`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Accept: 'text/event-stream',
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null)
+      if (response.status === 401 && token && typeof window !== 'undefined') window.dispatchEvent(new Event('etl:unauthorized'))
+      throw new ApiError(payload?.message || `流式请求失败（${response.status}）`, response.status, payload?.code || 'HTTP_ERROR', payload?.detail)
+    }
+    if (!response.body) {
+      const text = await response.text()
+      const { frames } = parseSseBuffer(text + '\n\n')
+      for (const frame of frames) onEvent(frame)
+      return
+    }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const parsed = parseSseBuffer(buffer)
+      buffer = parsed.rest
+      for (const frame of parsed.frames) onEvent(frame)
+    }
+    if (buffer.trim()) {
+      const { frames } = parseSseBuffer(buffer + '\n\n')
+      for (const frame of frames) onEvent(frame)
+    }
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    if (controller.signal.aborted) {
+      if (options.signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
+      throw new ApiError('流式分析超时，请检查查询状态。', 0, 'TIMEOUT')
+    }
+    throw new ApiError('无法连接流式服务，请检查后端地址与服务状态。', 0, 'NETWORK_ERROR')
+  } finally {
+    globalThis.clearTimeout(timer)
+    options.signal?.removeEventListener('abort', abort)
+  }
+}

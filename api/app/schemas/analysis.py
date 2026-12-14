@@ -19,6 +19,7 @@ class AnalysisSessionOut(BaseModel):
     id: uuid.UUID
     project_id: uuid.UUID
     datasource_id: uuid.UUID
+    profile_id: uuid.UUID | None = None
     created_by: uuid.UUID
     title: str
     created_at: datetime
