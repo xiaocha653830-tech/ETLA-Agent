@@ -1,23 +1,30 @@
 """应用配置 —— 统一从环境变量 / .env 读取（SPEC §2 技术栈）。"""
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# 无论从项目根目录还是 api/ 目录启动，都稳定读取 api/.env
+_API_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+# 开发环境内置占位密钥（非开发环境禁止使用）
+DEV_DEFAULT_SECRET_KEY = "dev-only-change-me-please-32bytes-min"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+        env_file=str(_API_ENV_FILE), env_file_encoding="utf-8", extra="ignore"
     )
 
     # ---- 应用 ----
     app_env: str = "dev"
     app_name: str = "ETLA-Agent"
     # 会话签名密钥：HS256 要求密钥 ≥ 32 字节（RFC 7518 §3.2）。
-    # 此处仅为开发占位值，生产环境必须替换（见下方 _validate_secret_key）。
-    app_secret_key: str = "dev-only-change-me-please-32bytes-min"
+    # 此处仅为开发占位值，非开发环境必须显式替换（见下方 _validate_secret_key）。
+    app_secret_key: str = DEV_DEFAULT_SECRET_KEY
     access_token_expire_minutes: int = 60
 
     # ---- PostgreSQL ----
@@ -148,13 +155,23 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_secret_key(self) -> "Settings":
-        """非开发环境必须使用足够强的会话签名密钥。
+        """非开发环境必须显式配置强密钥，且严禁使用项目内置默认占位密钥。
 
-        开发环境允许使用占位密钥（便于零配置启动），其余环境一律拒绝弱密钥，
-        避免把 dev 值带上生产。
+        开发环境允许使用占位密钥（便于零配置本地运行）；非开发环境不仅校验长度，
+        还拒绝默认占位值，防止默认密钥被直接带上非开发环境。
         """
-        if self.app_env != "dev" and len(self.app_secret_key.encode("utf-8")) < 32:
-            raise ValueError("APP_SECRET_KEY 长度不足 32 字节；生产环境必须替换为随机强密钥")
+        secret = (self.app_secret_key or "").strip()
+        if not secret:
+            raise ValueError("APP_SECRET_KEY 不能为空")
+        if self.app_env != "dev":
+            if secret == DEV_DEFAULT_SECRET_KEY:
+                raise ValueError(
+                    "非开发环境禁止使用默认占位 APP_SECRET_KEY，请显式配置独立随机强密钥"
+                )
+            if len(secret.encode("utf-8")) < 32:
+                raise ValueError(
+                    "APP_SECRET_KEY 长度不足 32 字节；非开发环境必须替换为随机强密钥"
+                )
         return self
 
     @property

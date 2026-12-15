@@ -194,7 +194,7 @@ class DeepSeekClient:
             )
         except Exception as exc:  # noqa: BLE001 —— SDK 异常层次多，按类型名分流
             name = exc.__class__.__name__
-            logger.warning("模型调用失败：%s", name)
+            logger.warning("模型调用失败：%s - %s", name, str(exc)[:300])
             if "Timeout" in name:
                 raise ModelTimeout(f"模型调用超时（{name}）") from exc
             raise ModelUnavailable(f"模型调用失败（{name}）") from exc

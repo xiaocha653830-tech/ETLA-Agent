@@ -137,3 +137,21 @@ def test_no_level_returns_the_full_plaintext(level: SensitivityLevel):
 def test_empty_value_stays_empty():
     assert mask_value(None, SensitivityLevel.L3) == ""
     assert mask_value("", SensitivityLevel.L4) == ""
+
+
+@pytest.mark.parametrize(
+    "col_name",
+    [
+        "region_name",
+        "product_name",
+        "category_name",
+        "store_name",
+        "city_name",
+        "channel_name",
+        "department_name",
+        "project_name",
+    ],
+)
+def test_business_dimension_names_are_not_misclassified_as_pii(col_name: str):
+    result = assess_column(col_name, ["华东", "华南", "旗舰店"])
+    assert result.level is SensitivityLevel.L2

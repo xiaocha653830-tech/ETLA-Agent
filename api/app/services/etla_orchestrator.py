@@ -24,8 +24,9 @@ from app.api.routes.datasources import authorized_datasource
 from app.core.errors import AppError, ResourceConflict, ResourceNotFound
 from app.models.analysis import AnalysisQuery, AnalysisQueryStatus, AnalysisSession
 from app.models.etla_task import EtlaTask, EtlaTaskMode, EtlaTaskStatus
-from app.models.execution import ExecutionRun
+from app.models.execution import ExecutionRun, ExecutionRunStatus
 from app.models.identity import User, UserRole
+from app.models.version import PipelineVersion
 from app.schemas.orchestrator import (
     ConfirmHybridMigrationRequest,
     CreateEtlaTaskRequest,
@@ -388,6 +389,47 @@ def create_and_dispatch_task(
         raise
 
 
+def _require_succeeded_pre_analysis(db: Session, task: EtlaTask) -> AnalysisQuery:
+    """强制确认 Hybrid 前置 Analysis Query 已真实成功，禁止绕过。"""
+    if task.pre_analysis_query_id is None:
+        raise ResourceConflict("前置 Analysis 分析尚未执行，不允许进入迁移规划")
+    query = db.get(AnalysisQuery, task.pre_analysis_query_id)
+    if query is None or query.project_id != task.project_id:
+        raise ResourceConflict("前置 Analysis 分析记录不存在或不属于当前项目，不允许进入迁移规划")
+    if query.status is not AnalysisQueryStatus.SUCCEEDED:
+        raise ResourceConflict(
+            f"前置 Analysis 分析状态为 {query.status.value}（未成功），不允许进入迁移规划"
+        )
+    return query
+
+
+def _require_succeeded_execution_run(
+    db: Session, task: EtlaTask, requested_run_id: uuid.UUID | None
+) -> ExecutionRun:
+    """强制确认 Hybrid 迁移已由真实 ExecutionRun 成功执行，禁止空对账或跨流程伪造。"""
+    if task.pipeline_run_id is None:
+        raise ResourceConflict("当前任务尚未完成迁移规划，不允许进入迁移后对账")
+
+    exec_run_id = requested_run_id or task.execution_run_id
+    if exec_run_id is None:
+        raise ResourceConflict("迁移后对账必须关联真实执行的 ExecutionRun（execution_run_id）")
+
+    exec_run = db.get(ExecutionRun, exec_run_id)
+    if exec_run is None or exec_run.project_id != task.project_id:
+        raise ResourceNotFound("关联的执行记录不存在或不属于当前项目")
+
+    version = db.get(PipelineVersion, exec_run.version_id)
+    if version is None or version.run_id != task.pipeline_run_id:
+        raise ResourceConflict("关联的 ExecutionRun 不属于当前任务的迁移流程，拒绝对账")
+
+    if exec_run.status is not ExecutionRunStatus.SUCCEEDED:
+        raise ResourceConflict(
+            f"关联的 ExecutionRun 当前状态为 {exec_run.status.value}，"
+            "仅执行成功（succeeded）的迁移才允许进入对账"
+        )
+    return exec_run
+
+
 def confirm_hybrid_migration(
     db: Session,
     *,
@@ -397,7 +439,7 @@ def confirm_hybrid_migration(
 ) -> EtlaTask:
     """Hybrid 阶段 2：用户确认/修改迁移需求后，将 Analysis 证据注入 ETL Engine 生成 Plan。
 
-    绝不绕过原有冻结、Gate、双维 Approval、ToolBroker 与执行链路。
+    绝不绕过前置 Analysis 成功校验，也不绕过原有冻结、Gate、双维 Approval、ToolBroker 与执行链路。
     """
     membership = require_project_member(task.project_id, user, db)
     ensure_role(membership, UserRole.MAKER)
@@ -406,6 +448,9 @@ def confirm_hybrid_migration(
         raise ResourceConflict("仅 hybrid 任务支持确认迁移规划阶段")
     if task.status not in (EtlaTaskStatus.AWAITING_CONFIRMATION, EtlaTaskStatus.FAILED):
         raise ResourceConflict(f"任务当前状态为 {task.status.value}，无法确认迁移规划")
+
+    # 硬门禁：前置 Analysis 必须真实成功，防止失败或被拦截的分析结果绕过进入迁移规划
+    _require_succeeded_pre_analysis(db, task)
 
     target_ds_id = payload.target_datasource_id or task.target_datasource_id
     if task.source_datasource_id is None or target_ds_id is None:
@@ -488,7 +533,7 @@ def reconcile_hybrid_task(
     payload: ReconcileHybridTaskRequest,
     user: User,
 ) -> EtlaTask:
-    """Hybrid 阶段 3：迁移完成后使用 Analysis Engine 只读分析 Target 并输出迁移前后对账。"""
+    """Hybrid 阶段 3：迁移真实执行成功后，使用 Analysis Engine 只读分析 Target 并输出对账。"""
     require_project_member(task.project_id, user, db)
 
     if task.resolved_intent != "hybrid":
@@ -498,11 +543,10 @@ def reconcile_hybrid_task(
     if task.target_datasource_id is None:
         raise ResourceConflict("缺少目标数据源，无法执行迁移后对账")
 
-    if payload.execution_run_id is not None:
-        exec_run = db.get(ExecutionRun, payload.execution_run_id)
-        if exec_run is None or exec_run.project_id != task.project_id:
-            raise ResourceNotFound("关联的执行记录不存在或不属于当前项目")
-        task.execution_run_id = exec_run.id
+    # 双重硬门禁：前置 Analysis 必须成功 + 必须关联归属本流程且真实执行成功的 ExecutionRun
+    _require_succeeded_pre_analysis(db, task)
+    exec_run = _require_succeeded_execution_run(db, task, payload.execution_run_id)
+    task.execution_run_id = exec_run.id
 
     task.status = EtlaTaskStatus.RECONCILING_TARGET
     task.error = None

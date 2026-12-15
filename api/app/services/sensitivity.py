@@ -90,7 +90,7 @@ _L3_KEYWORDS: dict[str, str] = {
 # 过于宽泛的关键词：命中这些词时需先排除技术性字段名（table_name 不是「姓名」）
 _GENERIC_KEYWORDS = frozenset({"name", "tel", "mail", "addr"})
 
-# 出现即说明该字段是技术元数据而非个人数据
+# 出现即说明该字段是技术元数据或非个人业务维度，而非自然人个人数据
 _STOPWORDS = frozenset(
     {
         "table",
@@ -116,9 +116,53 @@ _STOPWORDS = frozenset(
         "connector",
         "topic",
         "bucket",
+        "region",
+        "province",
+        "city",
+        "country",
+        "area",
+        "district",
+        "zone",
+        "product",
+        "goods",
+        "sku",
+        "item",
+        "category",
+        "brand",
+        "store",
+        "shop",
+        "channel",
+        "warehouse",
+        "dept",
+        "department",
+        "company",
+        "org",
+        "organization",
+        "merchant",
+        "supplier",
+        "vendor",
+        "project",
+        "team",
+        "group",
+        "plan",
+        "metric",
+        "dim",
         "目录",
         "表名",
         "字段",
+        "大区",
+        "地区",
+        "省份",
+        "城市",
+        "商品",
+        "产品",
+        "品类",
+        "品牌",
+        "门店",
+        "渠道",
+        "部门",
+        "公司",
+        "项目",
     }
 )
 

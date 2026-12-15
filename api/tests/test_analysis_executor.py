@@ -9,7 +9,7 @@ from sqlalchemy.exc import OperationalError
 from app.core.errors import PermissionDenied
 from app.models.audit import AuditRecord
 from app.services.analysis import execute_readonly_query
-from app.services.analysis.executor import _apply_readonly_session
+from app.services.analysis.executor import _apply_readonly_session, mask_result_rows
 from app.services.audit import (
     EVENT_ANALYSIS_BLOCKED,
     EVENT_ANALYSIS_EXECUTED,
@@ -211,3 +211,82 @@ def test_timeout_error_records_timeout_audit_event(session_factory):
             )
         records = list(db.scalars(select(AuditRecord)))
         assert any(r.event_type == EVENT_ANALYSIS_TIMEOUT for r in records)
+
+
+def test_mask_result_rows_propagates_sensitivity_across_sql_alias_and_expressions():
+    # 1) 简单字段别名：SELECT user_phone AS contact FROM orders
+    #    即使样例值不满足手机号正则，也必须通过 AST 投影血缘继承 L3 脱敏
+    sql_alias = "SELECT order_id, region, user_phone AS contact FROM orders"
+    rows = [
+        {"order_id": 1, "region": "华东", "contact": "internal-contact-001"},
+        {"order_id": 2, "region": "华南", "contact": "internal-contact-002"},
+    ]
+    masked, masked_cols = mask_result_rows(
+        ["order_id", "region", "contact"],
+        rows,
+        column_sensitivity={"order_id": "L1", "region": "L2", "user_phone": "L3"},
+        sql=sql_alias,
+        dialect="mysql",
+    )
+    assert masked_cols == ["contact"]
+    assert all(r["contact"] != "internal-contact-001" and "*" in str(r["contact"]) for r in masked)
+    # 普通字段正常展示
+    assert masked[0]["region"] == "华东"
+    assert masked[0]["order_id"] == 1
+
+    # 2) 引用敏感列的表达式：CONCAT('tel:', user_phone) AS contact_expr 必须继承脱敏，
+    #    同时纯数值聚合 SUM(amount) AS total_amount 保持正常数值展示
+    sql_expr = (
+        "SELECT region, CONCAT('tel:', user_phone) AS contact_expr, "
+        "SUM(amount) AS total_amount FROM orders GROUP BY region, user_phone"
+    )
+    expr_rows = [
+        {"region": "华东", "contact_expr": "tel:abc", "total_amount": 300.0},
+    ]
+    masked_expr, masked_expr_cols = mask_result_rows(
+        ["region", "contact_expr", "total_amount"],
+        expr_rows,
+        column_sensitivity={"region": "L2", "user_phone": "L3", "amount": "L2"},
+        sql=sql_expr,
+        dialect="mysql",
+    )
+    assert masked_expr_cols == ["contact_expr"]
+    assert "*" in str(masked_expr[0]["contact_expr"])
+    assert masked_expr[0]["total_amount"] == 300.0
+
+
+def test_mask_result_rows_conservative_on_unknown_source_expression():
+    # 标量子查询等无法确定来源的非数值表达式，若返回字符串则保守脱敏
+    sql = (
+        "SELECT region, "
+        "(SELECT MAX(note) FROM orders) AS unknown_expr "
+        "FROM orders"
+    )
+    rows = [{"region": "华东", "unknown_expr": "secret_value_123456"}]
+    masked, masked_cols = mask_result_rows(
+        ["region", "unknown_expr"],
+        rows,
+        column_sensitivity={"region": "L2"},
+        sql=sql,
+        dialect="mysql",
+    )
+    assert masked_cols == ["unknown_expr"]
+    assert masked[0]["unknown_expr"] != "secret_value_123456"
+    assert masked[0]["region"] == "华东"
+
+
+def test_mask_result_rows_catches_sensitive_value_after_first_ten_rows():
+    # 前 12 行全为普通/空值，第 13 行才出现真实手机号，必须被全量检测捕获并脱敏
+    rows = [{"remark": f"normal-{i}"} for i in range(12)]
+    rows.append({"remark": "13800138099"})
+
+    masked, masked_cols = mask_result_rows(
+        ["remark"],
+        rows,
+        column_sensitivity={"remark": "L2"},
+        sql="SELECT remark FROM orders",
+        dialect="sqlite",
+    )
+    assert masked_cols == ["remark"]
+    assert masked[-1]["remark"] != "13800138099"
+    assert "*" in str(masked[-1]["remark"])

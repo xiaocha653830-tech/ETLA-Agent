@@ -100,16 +100,19 @@ def reconcile_task(
 
 @router.post("/tasks/{task_id}/retry", response_model=EtlaTaskOut)
 def retry_task(task_id: uuid.UUID, user: CurrentUser, db: DbSession) -> EtlaTask:
-    """从失败阶段恢复执行，复用已成功的前置产物。"""
+    """从失败阶段恢复执行，严格复用前置 Analysis 与 ExecutionRun 校验，绝不绕过状态门禁。"""
     task = _authorized_task(db, task_id, user)
     if task.status is not EtlaTaskStatus.FAILED:
         raise ResourceConflict(f"任务当前状态为 {task.status.value}，仅失败任务支持恢复重试")
 
     if task.resolved_intent == "hybrid" and task.pipeline_run_id is not None:
         return reconcile_hybrid_task(
-            db, task=task, payload=ReconcileHybridTaskRequest(), user=user
+            db,
+            task=task,
+            payload=ReconcileHybridTaskRequest(execution_run_id=task.execution_run_id),
+            user=user,
         )
-    if task.resolved_intent == "hybrid" and task.analysis_evidence is not None:
+    if task.resolved_intent == "hybrid" and task.pre_analysis_query_id is not None:
         return confirm_hybrid_migration(
             db,
             task=task,

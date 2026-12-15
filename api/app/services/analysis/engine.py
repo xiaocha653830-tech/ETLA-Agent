@@ -55,6 +55,20 @@ _SQL_REPAIR_SYSTEM = """你是 ETLA 平台的【SQL 语法纠错器】。
 }"""
 
 
+_DB_PRIVILEGE_ERROR_KEYWORDS = (
+    "permission denied",
+    "insufficientprivilege",
+    "access denied",
+    "select command denied",
+    "not authorized",
+)
+
+
+def _is_db_privilege_error(db_err: str) -> bool:
+    lower = (db_err or "").lower()
+    return any(kw in lower for kw in _DB_PRIVILEGE_ERROR_KEYWORDS)
+
+
 def _column_sensitivity_map(endpoint: EndpointContext) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for table in endpoint.tables:
@@ -169,8 +183,10 @@ def run_analysis_query(
             )
         )
     except Exception as exc:  # noqa: BLE001
+        detail = getattr(exc, "message", None) or str(exc)
+        logger.warning("Analysis NL2SQL 生成失败：%s - %s", exc.__class__.__name__, detail)
         record.status = AnalysisQueryStatus.FAILED
-        record.error = f"NL2SQL 生成失败：{exc.__class__.__name__}"
+        record.error = f"NL2SQL 生成失败：{exc.__class__.__name__}（{detail[:200]}）"
         record_audit(
             db,
             event_type=EVENT_ANALYSIS_FAILED,
@@ -222,6 +238,18 @@ def run_analysis_query(
             return record
         except SQLAlchemyError as exc:
             db_err = str(exc.orig if getattr(exc, "orig", None) else exc)
+            if _is_db_privilege_error(db_err):
+                # 数据库账号权限不足无法通过改写 SQL 修复，立即快速失败并提示授权，不浪费 LLM 重试
+                record.status = AnalysisQueryStatus.FAILED
+                record.generated_sql = sql
+                record.repair_attempts = attempts
+                record.error = (
+                    f"数据库只读账号权限不足（请为该库表授予 SELECT 权限）：{db_err[:300]}"
+                )
+                db.commit()
+                db.refresh(record)
+                emit("failed", {"error": record.error})
+                return record
             if attempts >= max_repairs:
                 record.status = AnalysisQueryStatus.FAILED
                 record.generated_sql = sql
@@ -243,10 +271,14 @@ def run_analysis_query(
                     )
                 )
             except Exception as repair_exc:  # noqa: BLE001
+                detail = getattr(repair_exc, "message", None) or str(repair_exc)
                 record.status = AnalysisQueryStatus.FAILED
                 record.generated_sql = sql
                 record.repair_attempts = attempts
-                record.error = f"SQL 自动纠错调用失败：{repair_exc.__class__.__name__}"
+                record.error = (
+                    f"SQL 自动纠错调用失败：{repair_exc.__class__.__name__}"
+                    f"（{detail[:120]}）；原数据库报错：{db_err[:200]}"
+                )
                 db.commit()
                 db.refresh(record)
                 emit("failed", {"error": record.error})

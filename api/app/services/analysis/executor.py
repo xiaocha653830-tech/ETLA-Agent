@@ -19,9 +19,12 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+import sqlglot
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlglot import exp
+from sqlglot.errors import ParseError, TokenError
 
 from app.core.errors import PermissionDenied
 from app.services.analysis.sql_guard import SqlGuardReport, validate_readonly_sql
@@ -76,23 +79,198 @@ def _json_safe_value(value: Any) -> Any:
     return str(value)
 
 
+_SENSITIVITY_RANK: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3, "L4": 4}
+
+# 纯数值聚合函数：输出为统计数值而非原始明细字符串，在未引用敏感列时无需保守脱敏
+_NUMERIC_AGG_TYPES: tuple[type[exp.Expression], ...] = tuple(
+    cls
+    for cls in (
+        getattr(exp, "Count", None),
+        getattr(exp, "Sum", None),
+        getattr(exp, "Avg", None),
+        getattr(exp, "Min", None),
+        getattr(exp, "Max", None),
+    )
+    if cls is not None
+)
+
+
+def _higher_level(
+    current: SensitivityLevel | None, candidate: SensitivityLevel | None
+) -> SensitivityLevel | None:
+    if current is None:
+        return candidate
+    if candidate is None:
+        return current
+    return (
+        candidate
+        if _SENSITIVITY_RANK[candidate.value] > _SENSITIVITY_RANK[current.value]
+        else current
+    )
+
+
+def _infer_projection_sensitivity(
+    sql: str | None,
+    dialect: str | None,
+    sens_map: dict[str, str],
+) -> tuple[dict[str, SensitivityLevel], set[str]]:
+    """基于 SQLGlot AST 分析 SELECT 投影列，推导结果别名的敏感级别与保守脱敏集合。
+
+    返回 ``(ast_sensitive_by_alias, conservative_expr_aliases)``：
+      - 简单列或列别名（如 ``SELECT customer_phone AS contact``）：将源列 L3/L4 级别传递到结果别名；
+      - 表达式若引用了任一 L3/L4 敏感列（如 ``CONCAT(phone, '') AS c``）：继承最高敏感级别；
+      - 无法确定来源的非数值聚合表达式（如标量子查询或未知来源字符串表达式）：加入保守脱敏集合，
+        当其结果含非空字符串时按 L3 保守脱敏，保留普通字段与数值指标正常展示。
+    """
+    if not sql or not sql.strip():
+        return {}, set()
+
+    dialect_key = (dialect or "").strip().lower()
+    sqlglot_dialect: str | None = None
+    if "postgres" in dialect_key:
+        sqlglot_dialect = "postgres"
+    elif "mysql" in dialect_key or "doris" in dialect_key:
+        sqlglot_dialect = "mysql"
+    elif "sqlite" in dialect_key:
+        sqlglot_dialect = "sqlite"
+
+    try:
+        parsed = sqlglot.parse_one(sql, read=sqlglot_dialect)
+    except (ParseError, TokenError, ValueError):
+        return {}, set()
+
+    selects: list[exp.Select] = []
+    if isinstance(parsed, exp.Select):
+        selects.append(parsed)
+    elif isinstance(parsed, (exp.Union, exp.Intersect, exp.Except)):
+        for node in parsed.find_all(exp.Select):
+            # 仅取顶层集合分支中的 SELECT（跳过嵌套子查询，以免子查询别名污染外层结果列）
+            parent = node.parent
+            if parent is None or isinstance(parent, (exp.Union, exp.Intersect, exp.Except)):
+                selects.append(node)
+
+    inferred: dict[str, SensitivityLevel] = {}
+    conservative: set[str] = set()
+
+    for sel in selects:
+        for proj in sel.expressions:
+            if isinstance(proj, exp.Star):
+                continue
+            inner = proj.this if isinstance(proj, exp.Alias) else proj
+            if isinstance(inner, exp.Star):
+                continue
+
+            out_name = (proj.alias_or_name or "").strip().lower()
+            if not out_name:
+                continue
+
+            # 1) 简单字段引用（含别名）：SELECT customer_phone AS contact
+            if isinstance(inner, exp.Column):
+                src_name = inner.name.lower()
+                declared = sens_map.get(src_name)
+                if declared in ("L3", "L4"):
+                    inferred[out_name] = _higher_level(
+                        inferred.get(out_name), SensitivityLevel(declared)
+                    )  # type: ignore[assignment]
+                continue
+
+            # 2) 表达式：检查其引用的所有列是否包含 L3/L4 敏感列
+            referenced_cols = list(inner.find_all(exp.Column))
+            expr_level: SensitivityLevel | None = None
+            has_unknown_col = False
+            for col_node in referenced_cols:
+                c_name = col_node.name.lower()
+                declared = sens_map.get(c_name)
+                if declared in ("L3", "L4"):
+                    expr_level = _higher_level(expr_level, SensitivityLevel(declared))
+                elif declared not in ("L1", "L2"):
+                    has_unknown_col = True
+
+            if expr_level is not None:
+                inferred[out_name] = _higher_level(
+                    inferred.get(out_name), expr_level
+                )  # type: ignore[assignment]
+                continue
+
+            # 3) 无法确定来源的表达式（如标量子查询或含未在 Profile 声明列的复杂表达式）：
+            #    排除纯常量、纯数值聚合与日期/时间格式化函数，对其余来源不明表达式标记为保守脱敏
+            if isinstance(inner, exp.Literal):
+                continue
+            if _NUMERIC_AGG_TYPES and isinstance(inner, _NUMERIC_AGG_TYPES):
+                continue
+            if isinstance(inner, exp.Func) and inner.sql_name().upper() in {
+                "TO_CHAR",
+                "DATE_FORMAT",
+                "DATE_TRUNC",
+                "STRFTIME",
+                "EXTRACT",
+                "YEAR",
+                "MONTH",
+                "DAY",
+                "QUARTER",
+                "DATE",
+            }:
+                continue
+            has_subquery = any(inner.find_all(exp.Subquery)) or any(inner.find_all(exp.Select))
+            if has_subquery or has_unknown_col or not referenced_cols:
+                conservative.add(out_name)
+
+    return inferred, conservative
+
+
 def mask_result_rows(
     columns: list[str],
     raw_rows: list[dict[str, Any]],
     column_sensitivity: dict[str, str] | None = None,
+    *,
+    sql: str | None = None,
+    dialect: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """对查询结果中的 L3/L4 敏感列执行动态脱敏，防问数旁路导出明文 PII。"""
+    """对查询结果中的 L3/L4 敏感列执行动态脱敏，防问数旁路导出明文 PII。
+
+    脱敏判定优先级：
+      1. SQLGlot AST 投影血缘（将原字段 L3/L4 敏感级传递到结果别名与表达式）；
+      2. MetadataProfile 中直接命中的列名分级（L3/L4）；
+      3. AST 标记为来源不确定的非数值表达式：若结果含字符串值，按 L3 保守脱敏；
+      4. 全量结果行兜底识别（不再局限于前 10 行），防止前几行无敏感样本时漏脱敏。
+    """
     sens_map = {k.lower(): v for k, v in (column_sensitivity or {}).items()}
+    ast_levels, conservative_aliases = _infer_projection_sensitivity(sql, dialect, sens_map)
     level_by_col: dict[str, SensitivityLevel] = {}
 
     for col in columns:
-        declared = sens_map.get(col.lower())
+        col_lower = col.lower()
+
+        # 1) AST 投影敏感级别传递（覆盖 SELECT customer_phone AS contact 及敏感列表达式）
+        if col_lower in ast_levels:
+            level_by_col[col] = ast_levels[col_lower]
+            continue
+
+        # 2) 直接命中 MetadataProfile 列定义
+        declared = sens_map.get(col_lower)
         if declared in ("L3", "L4"):
             level_by_col[col] = SensitivityLevel(declared)
             continue
-        # 若列是表达式别名未在 MetadataProfile 中显式命中，用前 10 行做值域兜底识别
-        samples = [str(row.get(col)) for row in raw_rows[:10] if row.get(col) is not None]
-        inferred = assess_column(col, samples)
+
+        # 3) 无法确定来源的表达式：若结果存在字符串值，采取保守脱敏策略
+        if col_lower in conservative_aliases:
+            has_string_val = any(
+                isinstance(row.get(col), str) and row.get(col).strip() != ""
+                for row in raw_rows
+            )
+            if has_string_val:
+                level_by_col[col] = SensitivityLevel.L3
+                continue
+
+        # 4) 全量结果行兜底识别（遍历所有返回行而非仅前 10 行，消除采样盲点）
+        all_samples = [
+            str(row.get(col))
+            for row in raw_rows
+            if row.get(col) is not None and str(row.get(col)).strip() != ""
+        ]
+        # 未在 Profile 中声明为安全列时同时结合列名与全量值评估；已声明为 L1/L2 时仅校验值本身防误伤
+        assess_name = "" if declared in ("L1", "L2") else col
+        inferred = assess_column(assess_name, all_samples)
         if inferred.level in (SensitivityLevel.L3, SensitivityLevel.L4):
             level_by_col[col] = inferred.level
 
@@ -322,7 +500,13 @@ def execute_readonly_query(
         {col: _json_safe_value(val) for col, val in zip(columns, row, strict=True)}
         for row in sliced
     ]
-    masked_rows, masked_columns = mask_result_rows(columns, raw_rows, column_sensitivity)
+    masked_rows, masked_columns = mask_result_rows(
+        columns,
+        raw_rows,
+        column_sensitivity,
+        sql=guard.sanitized_sql,
+        dialect=datasource_type or dialect,
+    )
 
     _record_audit_safe(
         audit_db,

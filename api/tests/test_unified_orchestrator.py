@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -12,8 +13,11 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.routes import analysis as analysis_route
 from app.api.routes import pipelines as pipelines_route
+from app.models.approval import Preparation, PreparationStatus, RiskLevel
 from app.models.audit import AuditRecord
 from app.models.datasource import MetadataProfile
+from app.models.execution import ExecutionRun, ExecutionRunStatus
+from app.models.version import PipelineVersion
 from app.services.audit import (
     EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED,
     EVENT_ORCHESTRATOR_RECONCILED,
@@ -325,7 +329,67 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
     assert "前置 Analysis 只读分析证据" in plan_prompt
     assert "SELECT region, SUM(amount) AS total FROM orders GROUP BY region" in plan_prompt
 
-    # 阶段 3：迁移完成后使用 Analysis Engine 分析 Target 并对账
+    # 阶段 3：未关联 ExecutionRun 时拒绝对账
+    missing_exec = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/reconcile",
+        json={"target_question": "核对 dwd_orders"},
+        headers=hybrid_world["headers"],
+    )
+    assert missing_exec.status_code == 409
+    assert "ExecutionRun" in missing_exec.json()["message"]
+
+    # 创建归属当前迁移流程的 Preparation + ExecutionRun，先验证 running 状态拒绝对账
+    with session_factory() as db:
+        version = db.scalar(
+            select(PipelineVersion).where(
+                PipelineVersion.run_id == uuid.UUID(confirmed["pipeline_run_id"])
+            )
+        )
+        assert version is not None
+        prep = Preparation(
+            project_id=uuid.UUID(hybrid_world["project_id"]),
+            version_id=version.id,
+            created_by=version.created_by,
+            status=PreparationStatus.COMMITTED,
+            risk_level=RiskLevel.P3,
+            fingerprint="f" * 64,
+            impact_scope={},
+            data_grading={},
+            budget={},
+            rollback_plan={},
+            risk_reasons=[],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        db.add(prep)
+        db.flush()
+        exec_run = ExecutionRun(
+            project_id=uuid.UUID(hybrid_world["project_id"]),
+            version_id=version.id,
+            preparation_id=prep.id,
+            created_by=version.created_by,
+            status=ExecutionRunStatus.RUNNING,
+            environment="dev",
+            artifact="f" * 64,
+        )
+        db.add(exec_run)
+        db.commit()
+        exec_run_id = str(exec_run.id)
+
+    running_rec = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/reconcile",
+        json={"execution_run_id": exec_run_id, "target_question": "核对 dwd_orders"},
+        headers=hybrid_world["headers"],
+    )
+    assert running_rec.status_code == 409
+    assert "running" in running_rec.json()["message"]
+
+    # 真实执行成功后（SUCCEEDED），再执行目标端对账
+    with session_factory() as db:
+        run_obj = db.get(ExecutionRun, uuid.UUID(exec_run_id))
+        assert run_obj is not None
+        run_obj.status = ExecutionRunStatus.SUCCEEDED
+        db.commit()
+
     monkeypatch.setattr(
         analysis_route,
         "get_llm_client",
@@ -339,12 +403,16 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
     )
     rec_resp = client.post(
         f"/api/v1/orchestrator/tasks/{task['id']}/reconcile",
-        json={"target_question": "核对 dwd_orders 各大区订单总金额"},
+        json={
+            "execution_run_id": exec_run_id,
+            "target_question": "核对 dwd_orders 各大区订单总金额",
+        },
         headers=hybrid_world["headers"],
     )
     assert rec_resp.status_code == 200, rec_resp.text
     done = rec_resp.json()
     assert done["status"] == "succeeded"
+    assert done["execution_run_id"] == exec_run_id
     assert done["post_analysis_query_id"] is not None
     assert done["reconciliation_report"]["consistent"] is True
     assert done["reconciliation_report"]["row_count_delta"] == 0
@@ -357,3 +425,147 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
         assert EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED in events
         assert EVENT_ORCHESTRATOR_RECONCILED in events
         assert verify_chain(db, trigger="manual").status.value == "verified"
+
+
+def test_hybrid_cannot_bypass_failed_analysis_via_confirm_or_retry(
+    client, hybrid_world, monkeypatch
+):
+    """P1-3：前置 Analysis 被拦截/失败时，confirm-migration 与 retry 均不得绕过进入迁移规划。"""
+    monkeypatch.setattr(
+        analysis_route,
+        "open_readonly_engine",
+        lambda ds: _wrap_engine(hybrid_world["src_engine"]),
+    )
+    # 模拟源端 Analysis 生成恶意 DROP SQL 导致前置分析被安全网关阻断（blocked）
+    monkeypatch.setattr(
+        analysis_route,
+        "get_llm_client",
+        lambda: FakeLLMClient([json.dumps({"sql": "DROP TABLE orders"})]),
+    )
+    create_resp = client.post(
+        "/api/v1/orchestrator/tasks",
+        json={
+            "project_id": hybrid_world["project_id"],
+            "user_prompt": "先分析订单再迁移到 Doris",
+            "mode": "hybrid",
+            "source_datasource_id": hybrid_world["src_ds_id"],
+            "target_datasource_id": hybrid_world["tgt_ds_id"],
+        },
+        headers=hybrid_world["headers"],
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    task = create_resp.json()
+    assert task["status"] == "failed"
+
+    # 直接调用 confirm-migration 必须被拒绝（409）
+    confirm_resp = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/confirm-migration",
+        json={"requirement": "强行绕过分析进入迁移"},
+        headers=hybrid_world["headers"],
+    )
+    assert confirm_resp.status_code == 409
+    assert "未成功" in confirm_resp.json()["message"]
+
+    # 调用 retry 也绝对不得绕过前置 Analysis 成功检查
+    retry_resp = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/retry",
+        headers=hybrid_world["headers"],
+    )
+    assert retry_resp.status_code == 409
+    assert "未成功" in retry_resp.json()["message"]
+
+
+def test_hybrid_reconcile_rejects_unrelated_execution_run_and_retry_cannot_bypass(
+    client, hybrid_world, session_factory, monkeypatch
+):
+    """P1-4：关联其他版本的 ExecutionRun 或失败 ExecutionRun 均被拒绝，且 retry 不可绕过。"""
+    monkeypatch.setattr(
+        analysis_route,
+        "open_readonly_engine",
+        lambda ds: _wrap_engine(hybrid_world["src_engine"]),
+    )
+    monkeypatch.setattr(
+        analysis_route,
+        "get_llm_client",
+        lambda: FakeLLMClient(
+            [json.dumps({"sql": "SELECT region, SUM(amount) AS total FROM orders GROUP BY region"})]
+        ),
+    )
+    task = client.post(
+        "/api/v1/orchestrator/tasks",
+        json={
+            "project_id": hybrid_world["project_id"],
+            "user_prompt": "先统计订单再迁移到 Doris",
+            "mode": "hybrid",
+            "source_datasource_id": hybrid_world["src_ds_id"],
+            "target_datasource_id": hybrid_world["tgt_ds_id"],
+        },
+        headers=hybrid_world["headers"],
+    ).json()
+
+    monkeypatch.setattr(
+        pipelines_route, "get_llm_client", lambda: FakeLLMClient(_etl_llm_responses())
+    )
+    monkeypatch.setattr(pipelines_route, "get_checkpointer", lambda: InMemorySaver())
+    confirmed = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/confirm-migration",
+        json={"requirement": "同步 orders 到 dwd_orders"},
+        headers=hybrid_world["headers"],
+    ).json()
+    assert confirmed["status"] == "awaiting_execution"
+
+    # 构造一个属于另一独立 PipelineVersion（不属于当前 pipeline_run_id）的 SUCCEEDED ExecutionRun
+    with session_factory() as db:
+        cur_version = db.scalar(
+            select(PipelineVersion).where(
+                PipelineVersion.run_id == uuid.UUID(confirmed["pipeline_run_id"])
+            )
+        )
+        assert cur_version is not None
+        other_version = PipelineVersion(
+            project_id=cur_version.project_id,
+            run_id=None,
+            version_no=99,
+            created_by=cur_version.created_by,
+            etl_plan=cur_version.etl_plan,
+            config=cur_version.config,
+            quality_rules=[],
+        )
+        db.add(other_version)
+        db.flush()
+        other_prep = Preparation(
+            project_id=cur_version.project_id,
+            version_id=other_version.id,
+            created_by=cur_version.created_by,
+            status=PreparationStatus.COMMITTED,
+            risk_level=RiskLevel.P3,
+            fingerprint="e" * 64,
+            impact_scope={},
+            data_grading={},
+            budget={},
+            rollback_plan={},
+            risk_reasons=[],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        db.add(other_prep)
+        db.flush()
+        other_exec = ExecutionRun(
+            project_id=cur_version.project_id,
+            version_id=other_version.id,
+            preparation_id=other_prep.id,
+            created_by=cur_version.created_by,
+            status=ExecutionRunStatus.SUCCEEDED,
+            environment="dev",
+            artifact="e" * 64,
+        )
+        db.add(other_exec)
+        db.commit()
+        other_exec_id = str(other_exec.id)
+
+    bad_rec = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/reconcile",
+        json={"execution_run_id": other_exec_id},
+        headers=hybrid_world["headers"],
+    )
+    assert bad_rec.status_code == 409
+    assert "不属于当前任务的迁移流程" in bad_rec.json()["message"]

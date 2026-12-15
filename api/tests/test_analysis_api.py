@@ -362,3 +362,48 @@ def test_open_readonly_engine_enforces_dedicated_readonly_credential(
     assert route.open_readonly_engine(ds_ro) == "engine"
     assert len(captured) == 1
     assert captured[0].secret == ro_cred
+
+
+def test_analysis_privilege_error_fails_fast_without_llm_repair(
+    client: TestClient, analysis_world, monkeypatch
+):
+    from sqlalchemy.exc import ProgrammingError
+
+    from app.services.analysis import engine as engine_mod
+
+    sess_id = client.post(
+        "/api/v1/analysis/sessions",
+        json={
+            "project_id": analysis_world["project_id"],
+            "datasource_id": analysis_world["datasource_id"],
+        },
+        headers=analysis_world["headers"],
+    ).json()["id"]
+
+    # 只准备 1 条 LLM 响应；若错误地进入纠错循环，FakeLLMClient 会报脚本耗尽
+    _install_stubs(
+        monkeypatch,
+        analysis_world["dw_engine"],
+        [json.dumps({"sql": "SELECT region, amount FROM sales"})],
+    )
+
+    def _raise_perm(*_args, **_kwargs):
+        raise ProgrammingError(
+            "SELECT region, amount FROM sales",
+            {},
+            Exception("permission denied for table sales"),
+        )
+
+    monkeypatch.setattr(engine_mod, "execute_readonly_query", _raise_perm)
+
+    resp = client.post(
+        f"/api/v1/analysis/sessions/{sess_id}/query",
+        json={"question": "查看销售"},
+        headers=analysis_world["headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "failed"
+    assert body["repair_attempts"] == 0
+    assert "权限不足" in body["error"]
+    assert "permission denied for table sales" in body["error"]
