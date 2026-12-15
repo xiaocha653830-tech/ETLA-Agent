@@ -64,6 +64,19 @@ const suggestedRequirement = computed(() => {
   return summary ? `基于只读分析口径「${q}」生成受管迁移方案。\n分析结论：${summary}` : q
 })
 
+const isHybridConfirmStep = computed(() => {
+  const t = activeTask.data.value
+  return Boolean(t && t.resolved_intent === 'hybrid' && (t.status === 'awaiting_confirmation' || t.status === 'failed'))
+})
+
+const hybridStepIndex = computed(() => {
+  const s = activeTask.data.value?.status
+  if (!s) return 0
+  if (s === 'succeeded') return 3
+  if (s === 'awaiting_execution' || s === 'reconciling_target') return 2
+  return 1
+})
+
 const TASK_STATUS_LABEL: Record<string, string> = {
   created: '已创建',
   analyzing_source: '源端分析中',
@@ -143,14 +156,12 @@ function selectTask(event: Event) {
 }
 </script>
 <template>
-  <PageHeader :title="result.data.value?.status === 'interrupted' ? '还需要补充一些信息' : 'ETLA Studio — 智能迁移与 Hybrid 编排'" description="支持独立迁移生成，以及由 Analysis 发起的 Hybrid 跨引擎编排（分析证据 → 确认规划 → 受管执行 → 全表对账）。">
-    <RouterLink v-if="id || taskId" to="/studio" class="btn">新建独立需求</RouterLink>
+  <PageHeader :title="result.data.value?.status === 'interrupted' ? '还需要补充一些信息' : '迁移编排'" description="支持独立 ETL 迁移方案生成，以及承接智能分析的 Hybrid 跨引擎编排与全表对账。">
+    <RouterLink v-if="id || taskId" to="/studio" class="btn">新建独立迁移</RouterLink>
   </PageHeader>
   <nav class="tabs">
-    <RouterLink to="/studio" class="selected">智能迁移 (ETL)</RouterLink>
-    <RouterLink to="/analysis">智能分析 (Analysis)</RouterLink>
+    <RouterLink to="/studio" class="selected">迁移方案与编排</RouterLink>
     <RouterLink to="/versions">版本与质量</RouterLink>
-    <RouterLink to="/governance">算子能力</RouterLink>
   </nav>
   <div class="stack">
     <Feedback :error="action.error.value || result.error.value || sources.error.value || history.error.value || activeTask.error.value" :success="action.success.value" />
@@ -178,6 +189,11 @@ function selectTask(event: Event) {
         <strong>Hybrid 跨引擎任务 {{ shortId(activeTask.data.value.id) }}</strong>
         <StatusBadge :status="activeTask.data.value.status" />
       </div>
+      <ol class="hybrid-steps">
+        <li :class="{ done: hybridStepIndex >= 1 }"><span class="mono">01</span> 分析证据已就绪</li>
+        <li :class="{ done: hybridStepIndex >= 2, current: hybridStepIndex === 1 }"><span class="mono">02</span> 确认迁移规划</li>
+        <li :class="{ done: hybridStepIndex >= 3, current: hybridStepIndex === 2 }"><span class="mono">03</span> 受管执行与全表对账</li>
+      </ol>
       <p class="small">
         当前阶段：<strong>{{ TASK_STATUS_LABEL[activeTask.data.value.status] || activeTask.data.value.status }}</strong>
         <span v-if="activeTask.data.value.pipeline_run_id"> · 迁移方案 <span class="mono">{{ shortId(activeTask.data.value.pipeline_run_id) }}</span></span>
@@ -270,6 +286,8 @@ function selectTask(event: Event) {
         :editable="role === 'maker'"
         :initial-source-id="activeTask.data.value?.source_datasource_id || undefined"
         :initial-requirement="suggestedRequirement"
+        :heading="isHybridConfirmStep ? '确认或修改 Hybrid 迁移需求' : '描述你的迁移需求'"
+        :submit-label="isHybridConfirmStep ? '确认需求并生成 Hybrid 方案' : '生成迁移方案'"
         @submit="generate"
       />
       <div class="stack">
@@ -290,6 +308,11 @@ function selectTask(event: Event) {
 .toolbar-row{display:flex;flex-wrap:wrap;gap:16px}
 .history-select{min-width:260px;max-width:470px;flex:1}
 .hybrid-panel{border-left:3px solid #111827}
+.hybrid-steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.hybrid-steps li{display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:6px;background:var(--canvas);font-size:12px;color:var(--muted)}
+.hybrid-steps li.current{border-color:#000;color:#000;background:#fff;font-weight:600}
+.hybrid-steps li.done{border-color:#000;color:#000}
+@media(max-width:760px){.hybrid-steps{grid-template-columns:1fr}}
 .sub-card{background:var(--canvas);border:1px solid var(--line);border-radius:6px;padding:12px}
 .badge{font-size:12px;padding:3px 8px;border-radius:4px;font-weight:600}
 .badge.ok{background:#dcfce7;color:#166534}

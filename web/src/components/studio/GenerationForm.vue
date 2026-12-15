@@ -8,6 +8,8 @@ const props = defineProps<{
   editable: boolean
   initialSourceId?: string
   initialRequirement?: string
+  heading?: string
+  submitLabel?: string
 }>()
 
 const emit = defineEmits<{
@@ -40,7 +42,7 @@ const targets = computed(() => props.sources.filter(source => source.type === 'd
 </script>
 <template>
   <form class="panel stack" @submit.prevent="emit('submit', { ...form })">
-    <h2>描述你的集成需求</h2>
+    <h2>{{ heading || '描述你的迁移需求' }}</h2>
     <fieldset class="stack" :disabled="busy || !editable">
       <label>来源
         <select v-model="form.source_datasource_id" required>
@@ -54,10 +56,10 @@ const targets = computed(() => props.sources.filter(source => source.type === 'd
           <option v-for="source in targets" :key="source.id" :value="source.id">{{ source.name }}</option>
         </select>
       </label>
-      <label>自然语言需求（可基于前置分析证据确认或修改）
+      <label>自然语言需求
         <textarea v-model="form.requirement" required maxlength="4000" rows="6" placeholder="将 orders 的订单编号、用户名、金额和日期全量同步到 Doris 的订单宽表。" />
       </label>
-      <button class="btn btn-primary" type="submit">{{ busy ? '正在生成…' : '确认需求并生成方案' }}</button>
+      <button class="btn btn-primary" type="submit">{{ busy ? '正在生成…' : (submitLabel || '生成迁移方案') }}</button>
     </fieldset>
     <p class="small muted">{{ editable ? '质量规则由工程师单独声明。系统遇到歧义时会先请求补充信息。' : '当前角色只读，方案生成由工程师操作。' }}</p>
     <RouterLink v-if="!targets.length" class="text-button" to="/datasources">先登记并探查 Doris 目标连接</RouterLink>

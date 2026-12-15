@@ -84,13 +84,12 @@ function launchEtl(item: AnalysisQuery) {
 }
 </script>
 <template>
-  <PageHeader title="ETLA Studio — 智能分析" description="受管只读自然语言问数：AST SQL 安全网关、独立只读账号、实时 SSE 进度、L3/L4 动态脱敏与声明式图表。" />
-  <nav class="tabs">
-    <RouterLink to="/studio">智能迁移 (ETL)</RouterLink>
-    <RouterLink to="/analysis" class="selected">智能分析 (Analysis)</RouterLink>
-    <RouterLink to="/versions">版本与质量</RouterLink>
-    <RouterLink to="/governance">算子能力</RouterLink>
-  </nav>
+  <PageHeader
+    title="智能分析"
+    description="受管只读自然语言问数：AST SQL 安全网关、独立只读账号、实时 SSE 进度、敏感列动态脱敏与声明式图表。"
+  >
+    <RouterLink to="/studio" class="btn">前往迁移编排</RouterLink>
+  </PageHeader>
   <div class="stack">
     <Feedback :error="action.error.value || sources.error.value || sessions.error.value || queries.error.value" :success="action.success.value" />
     <div class="analysis-grid">
