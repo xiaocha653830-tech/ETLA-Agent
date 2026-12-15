@@ -5,7 +5,6 @@ import { api } from '../../api'
 import { useLoad } from '../../composables/useLoad'
 import { useAction } from '../../composables/useAction'
 import { useSession } from '../../composables/useSession'
-import { useAnalysisHandoff } from '../../composables/useAnalysisHandoff'
 import { dateTime, shortId } from '../../utils/display'
 import type { AnalysisQuery } from '../../types'
 import PageHeader from '../shared/PageHeader.vue'
@@ -18,7 +17,6 @@ const route = useRoute()
 const router = useRouter()
 const { state } = useSession()
 const action = useAction()
-const handoff = useAnalysisHandoff()
 
 const sources = useLoad(signal => api.datasources(state.projectId, signal), () => state.projectId)
 const sessions = useLoad(signal => api.analysisSessions(state.projectId, signal), () => state.projectId)
@@ -72,12 +70,17 @@ function ask() {
   )
 }
 
-async function launchEtl(item: AnalysisQuery) {
-  handoff.setFromQuery(item)
-  await router.push({
-    path: '/studio',
-    query: { from_session: item.session_id, from_query: item.id },
-  })
+function launchEtl(item: AnalysisQuery) {
+  return action.run(
+    () => api.createHybridTaskFromAnalysis({ project_id: state.projectId, query_id: item.id }),
+    async created => {
+      await router.push({
+        path: '/studio',
+        query: { task_id: created.id },
+      })
+    },
+    '已创建 Hybrid 跨引擎编排任务，正在前往 Studio 确认迁移需求。',
+  )
 }
 </script>
 <template>
@@ -151,7 +154,7 @@ async function launchEtl(item: AnalysisQuery) {
             <div v-if="item.status === 'succeeded'" class="actions spread">
               <span class="small muted" v-if="item.masked_columns.length">已脱敏敏感列：{{ item.masked_columns.join(', ') }}</span>
               <span v-else class="small muted">无敏感列命中</span>
-              <button type="button" class="btn" @click="launchEtl(item)">携带分析证据发起 ETL 迁移</button>
+              <button type="button" class="btn" :disabled="action.busy.value" @click="launchEtl(item)">进入 Hybrid 迁移编排</button>
             </div>
           </div>
           <EmptyState v-if="!(queries.data.value?.length) && !queries.loading.value" title="开始提问" description="输入业务问题，系统将通过 SSE 实时推送只读 SQL 生成、AST 安全校验与统计图表。" />

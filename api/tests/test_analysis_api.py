@@ -407,3 +407,100 @@ def test_analysis_privilege_error_fails_fast_without_llm_repair(
     assert body["repair_attempts"] == 0
     assert "权限不足" in body["error"]
     assert "permission denied for table sales" in body["error"]
+
+
+def test_sse_stream_uses_isolated_session_and_releases_resources_on_success_and_error(
+    client: TestClient, analysis_world, monkeypatch
+):
+    from app.api.routes import analysis as route
+
+    sess_id = client.post(
+        "/api/v1/analysis/sessions",
+        json={
+            "project_id": analysis_world["project_id"],
+            "datasource_id": analysis_world["datasource_id"],
+        },
+        headers=analysis_world["headers"],
+    ).json()["id"]
+
+    disposed_count = 0
+    closed_worker_sessions = 0
+    worker_session_ids: list[int] = []
+    request_session_ids: list[int] = []
+
+    orig_factory_builder = route.create_worker_session_factory
+
+    def _tracking_factory_builder(request_db):
+        request_session_ids.append(id(request_db))
+        real_factory = orig_factory_builder(request_db)
+
+        def _make_worker_db():
+            nonlocal closed_worker_sessions
+            wdb = real_factory()
+            worker_session_ids.append(id(wdb))
+            orig_close = wdb.close
+
+            def _tracked_close():
+                nonlocal closed_worker_sessions
+                closed_worker_sessions += 1
+                return orig_close()
+
+            wdb.close = _tracked_close  # type: ignore[method-assign]
+            return wdb
+
+        return _make_worker_db
+
+    class _TrackedEngineProxy:
+        def __getattr__(self, item):
+            return getattr(analysis_world["dw_engine"], item)
+
+        def dispose(self):
+            nonlocal disposed_count
+            disposed_count += 1
+
+    monkeypatch.setattr(route, "create_worker_session_factory", _tracking_factory_builder)
+    monkeypatch.setattr(route, "open_readonly_engine", lambda _ds: _TrackedEngineProxy())
+    monkeypatch.setattr(
+        route,
+        "get_llm_client",
+        lambda: FakeLLMClient(
+            [
+                json.dumps(
+                    {"sql": "SELECT region, SUM(amount) AS total FROM sales GROUP BY region"}
+                )
+            ]
+        ),
+    )
+
+    # 1) 两次独立 SSE 请求（内存 SQLite 使用 StaticPool 单连接，避免 C 驱动共享句柄竞争，
+    #    通过比对 Session 实例 ID 证明后台线程每次都创建了独立于请求线程的 Session）
+    for idx in (1, 2):
+        resp = client.post(
+            f"/api/v1/analysis/sessions/{sess_id}/query/stream",
+            json={"question": f"流式查询 {idx}"},
+            headers=analysis_world["headers"],
+        )
+        assert resp.status_code == 200
+        assert "event: result" in resp.text
+
+    assert len(worker_session_ids) == 2
+    assert len(set(worker_session_ids)) == 2
+    assert set(worker_session_ids).isdisjoint(set(request_session_ids))
+    assert closed_worker_sessions == 2
+    assert disposed_count == 2
+
+    # 2) 后台线程执行异常时，依然推送 error 帧并释放 worker Session 与只读引擎
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated stream worker crash")
+
+    monkeypatch.setattr(route, "run_analysis_query", _boom)
+    err_resp = client.post(
+        f"/api/v1/analysis/sessions/{sess_id}/query/stream",
+        json={"question": "触发异常"},
+        headers=analysis_world["headers"],
+    )
+    assert err_resp.status_code == 200
+    assert "event: error" in err_resp.text
+    assert "simulated stream worker crash" in err_resp.text
+    assert closed_worker_sessions == 3
+    assert disposed_count == 3

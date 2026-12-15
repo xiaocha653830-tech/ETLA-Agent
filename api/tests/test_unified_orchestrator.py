@@ -390,17 +390,6 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
         run_obj.status = ExecutionRunStatus.SUCCEEDED
         db.commit()
 
-    monkeypatch.setattr(
-        analysis_route,
-        "get_llm_client",
-        lambda: FakeLLMClient(
-            [
-                json.dumps(
-                    {"sql": "SELECT region, SUM(amount) AS total FROM dwd_orders GROUP BY region"}
-                )
-            ]
-        ),
-    )
     rec_resp = client.post(
         f"/api/v1/orchestrator/tasks/{task['id']}/reconcile",
         json={
@@ -413,10 +402,29 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
     done = rec_resp.json()
     assert done["status"] == "succeeded"
     assert done["execution_run_id"] == exec_run_id
-    assert done["post_analysis_query_id"] is not None
-    assert done["reconciliation_report"]["consistent"] is True
-    assert done["reconciliation_report"]["row_count_delta"] == 0
-    assert done["reconciliation_report"]["metric_diffs"]["total"]["matched"] is True
+    report = done["reconciliation_report"]
+    assert report["mode"] == "full_table_aggregate"
+    assert report["consistent"] is True
+    assert report["count"] == {
+        "source": 2,
+        "target": 2,
+        "delta": 0,
+        "matched": True,
+        "status": "compared",
+    }
+    assert report["row_count_delta"] == 0
+    assert len(report["null_counts"]) == 2
+    assert all(item["matched"] is True for item in report["null_counts"])
+    # amount 为数值列，执行 SUM 对账；region 为文本列，明确标为 unavailable
+    amount_sum = next(item for item in report["sums"] if item["source_field"] == "amount")
+    assert amount_sum["status"] == "compared"
+    assert amount_sum["source_sum"] == 750.0
+    assert amount_sum["target_sum"] == 750.0
+    assert amount_sum["matched"] is True
+    region_sum = next(item for item in report["sums"] if item["source_field"] == "region")
+    assert region_sum["status"] == "unavailable"
+    assert any(u["source_field"] == "region" for u in report["unavailable_metrics"])
+    assert report["discrepancies"] == []
 
     # 验证审计账本完整记录了 Orchestrator 全链路事件且哈希链完好
     with session_factory() as db:
@@ -425,6 +433,139 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
         assert EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED in events
         assert EVENT_ORCHESTRATOR_RECONCILED in events
         assert verify_chain(db, trigger="manual").status.value == "verified"
+
+
+def test_create_hybrid_from_existing_analysis_and_detect_reconciliation_discrepancies(
+    client, hybrid_world, session_factory, monkeypatch
+):
+    """P0 + P1：复用已有成功 AnalysisQuery 发起 Hybrid，并验证数据不一致时的对账差异明细。"""
+    monkeypatch.setattr(
+        analysis_route,
+        "open_readonly_engine",
+        lambda ds: _wrap_engine(
+            hybrid_world["src_engine"]
+            if str(ds.id) == hybrid_world["src_ds_id"]
+            else hybrid_world["tgt_engine"]
+        ),
+    )
+    monkeypatch.setattr(
+        analysis_route,
+        "get_llm_client",
+        lambda: FakeLLMClient(
+            [json.dumps({"sql": "SELECT region, SUM(amount) AS total FROM orders GROUP BY region"})]
+        ),
+    )
+
+    # 1) 先在独立 Analysis 中执行一次成功查询
+    sess = client.post(
+        "/api/v1/analysis/sessions",
+        json={
+            "project_id": hybrid_world["project_id"],
+            "datasource_id": hybrid_world["src_ds_id"],
+            "title": "源端探索",
+        },
+        headers=hybrid_world["headers"],
+    ).json()
+    q_resp = client.post(
+        f"/api/v1/analysis/sessions/{sess['id']}/query",
+        json={"question": "统计各大区销售额"},
+        headers=hybrid_world["headers"],
+    ).json()
+    assert q_resp["status"] == "succeeded"
+
+    # 2) 直接复用该 AnalysisQuery 创建 Hybrid 任务（不重跑分析）
+    from_resp = client.post(
+        "/api/v1/orchestrator/tasks/from-analysis",
+        json={
+            "project_id": hybrid_world["project_id"],
+            "query_id": q_resp["id"],
+            "target_datasource_id": hybrid_world["tgt_ds_id"],
+        },
+        headers=hybrid_world["headers"],
+    )
+    assert from_resp.status_code == 201, from_resp.text
+    task = from_resp.json()
+    assert task["status"] == "awaiting_confirmation"
+    assert task["pre_analysis_query_id"] == q_resp["id"]
+    assert task["analysis_evidence"]["query_id"] == q_resp["id"]
+
+    # 跨项目或失败查询不得复用
+    bad_proj = client.post(
+        "/api/v1/orchestrator/tasks/from-analysis",
+        json={
+            "project_id": hybrid_world["project_id"],
+            "query_id": q_resp["id"],
+        },
+        headers=hybrid_world["other_headers"],
+    )
+    assert bad_proj.status_code == 403
+
+    # 3) 确认迁移规划并绑定一个真实 SUCCEEDED 的 ExecutionRun
+    monkeypatch.setattr(
+        pipelines_route, "get_llm_client", lambda: FakeLLMClient(_etl_llm_responses())
+    )
+    monkeypatch.setattr(pipelines_route, "get_checkpointer", lambda: InMemorySaver())
+    confirmed = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/confirm-migration",
+        json={"requirement": "将 orders 同步到 dwd_orders"},
+        headers=hybrid_world["headers"],
+    ).json()
+
+    with session_factory() as db:
+        version = db.scalar(
+            select(PipelineVersion).where(
+                PipelineVersion.run_id == uuid.UUID(confirmed["pipeline_run_id"])
+            )
+        )
+        assert version is not None
+        prep = Preparation(
+            project_id=uuid.UUID(hybrid_world["project_id"]),
+            version_id=version.id,
+            created_by=version.created_by,
+            status=PreparationStatus.COMMITTED,
+            risk_level=RiskLevel.P3,
+            fingerprint="d" * 64,
+            impact_scope={},
+            data_grading={},
+            budget={},
+            rollback_plan={},
+            risk_reasons=[],
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        db.add(prep)
+        db.flush()
+        exec_run = ExecutionRun(
+            project_id=uuid.UUID(hybrid_world["project_id"]),
+            version_id=version.id,
+            preparation_id=prep.id,
+            created_by=version.created_by,
+            status=ExecutionRunStatus.SUCCEEDED,
+            environment="dev",
+            artifact="d" * 64,
+        )
+        db.add(exec_run)
+        db.commit()
+        exec_run_id = str(exec_run.id)
+
+    # 4) 制造目标表数据不一致（插入 1 条带 NULL 且金额不同的记录）
+    with hybrid_world["tgt_engine"].begin() as conn:
+        conn.execute(text("INSERT INTO dwd_orders VALUES (NULL, 50.0)"))
+
+    rec = client.post(
+        f"/api/v1/orchestrator/tasks/{task['id']}/reconcile",
+        json={"execution_run_id": exec_run_id},
+        headers=hybrid_world["headers"],
+    )
+    assert rec.status_code == 200, rec.text
+    done = rec.json()
+    # 区分任务状态与数据一致性：对账流程 succeeded，但 consistent 为 False 且列明差异
+    assert done["status"] == "succeeded"
+    rep = done["reconciliation_report"]
+    assert rep["consistent"] is False
+    assert rep["count"]["delta"] == 1
+    assert any("行数不一致" in d for d in rep["discrepancies"])
+    assert any("空值数不一致" in d for d in rep["discrepancies"])
+    assert any("数值汇总不一致" in d for d in rep["discrepancies"])
 
 
 def test_hybrid_cannot_bypass_failed_analysis_via_confirm_or_retry(

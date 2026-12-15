@@ -15,6 +15,7 @@ from app.schemas.orchestrator import (
     ClassifyIntentRequest,
     ConfirmHybridMigrationRequest,
     CreateEtlaTaskRequest,
+    CreateHybridFromAnalysisRequest,
     EtlaTaskOut,
     ReconcileHybridTaskRequest,
 )
@@ -22,6 +23,7 @@ from app.services.etla_orchestrator import (
     classify_etla_intent,
     confirm_hybrid_migration,
     create_and_dispatch_task,
+    create_hybrid_task_from_analysis,
     reconcile_hybrid_task,
 )
 
@@ -53,6 +55,18 @@ def create_task(
 ) -> EtlaTask:
     """统一业务调度入口：支持 analysis / migration / hybrid / auto。"""
     return create_and_dispatch_task(db, payload=payload, user=user)
+
+
+@router.post(
+    "/tasks/from-analysis",
+    response_model=EtlaTaskOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_task_from_analysis(
+    payload: CreateHybridFromAnalysisRequest, user: CurrentUser, db: DbSession
+) -> EtlaTask:
+    """复用已有成功的 AnalysisQuery 创建 Hybrid 任务（不重跑分析）。"""
+    return create_hybrid_task_from_analysis(db, payload=payload, user=user)
 
 
 @router.get("/tasks", response_model=list[EtlaTaskOut])

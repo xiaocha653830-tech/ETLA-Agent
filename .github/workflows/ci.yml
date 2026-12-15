@@ -1,0 +1,75 @@
+name: ETLA-Agent CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    name: Backend (pytest + ruff + alembic)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    env:
+      APP_ENV: dev
+      LLM_BACKEND: fake
+      DATA_PLANE_BACKEND: unavailable
+      SEMANTIC_KNOWLEDGE_ENABLED: "true"
+      SEMANTIC_STORE_BACKEND: memory
+      EMBEDDING_BACKEND: fake
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: api/pyproject.toml
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Ruff lint check
+        run: ruff check app tests
+
+      - name: Verify single Alembic head
+        run: |
+          HEAD_COUNT=$(alembic heads | wc -l)
+          echo "Alembic heads count: $HEAD_COUNT"
+          test "$HEAD_COUNT" -eq 1
+
+      - name: Run offline pytest suite
+        run: pytest -q
+
+  frontend:
+    name: Frontend (vitest + vue-tsc + vite build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Vitest unit tests
+        run: npm run test
+
+      - name: Run TypeScript check and Vite build
+        run: npm run build

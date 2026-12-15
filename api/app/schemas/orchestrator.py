@@ -28,6 +28,15 @@ class CreateEtlaTaskRequest(BaseModel):
     analysis_question: str | None = Field(default=None, max_length=2000)
 
 
+class CreateHybridFromAnalysisRequest(BaseModel):
+    """复用已有成功的 AnalysisQuery 创建 Hybrid 任务（不重复执行分析）。"""
+
+    project_id: uuid.UUID
+    query_id: uuid.UUID
+    target_datasource_id: uuid.UUID | None = None
+    user_prompt: str | None = Field(default=None, max_length=4000)
+
+
 class ConfirmHybridMigrationRequest(BaseModel):
     requirement: str | None = Field(default=None, max_length=4000)
     target_datasource_id: uuid.UUID | None = None

@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, watch } from 'vue'
+import { computed, onScopeDispose, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../../api'
 import { useSession } from '../../composables/useSession'
 import { useLoad } from '../../composables/useLoad'
 import { useAction } from '../../composables/useAction'
-import { buildSuggestedRequirement, useAnalysisHandoff } from '../../composables/useAnalysisHandoff'
 import { shortId, statusLabel } from '../../utils/display'
 import PageHeader from '../shared/PageHeader.vue'
 import Feedback from '../shared/Feedback.vue'
 import EmptyState from '../shared/EmptyState.vue'
+import StatusBadge from '../shared/StatusBadge.vue'
 import GenerationForm from './GenerationForm.vue'
 import ClarificationForm from './ClarificationForm.vue'
 import PlanPreview from './PlanPreview.vue'
@@ -17,35 +17,63 @@ import PlanPreview from './PlanPreview.vue'
 const route = useRoute()
 const router = useRouter()
 const { state, role } = useSession()
-const handoff = useAnalysisHandoff()
 const id = computed(() => String(route.params.id || ''))
-const fromQueryId = computed(() => String(route.query.from_query || ''))
+const taskId = computed(() => String(route.query.task_id || ''))
 
 const sources = useLoad(signal => api.datasources(state.projectId, signal), () => state.projectId)
 const history = useLoad(signal => api.generations(state.projectId, signal), () => state.projectId)
+const tasks = useLoad(signal => api.orchestratorTasks(state.projectId, signal), () => state.projectId)
+const activeTask = useLoad(signal => api.orchestratorTask(taskId.value, signal), () => taskId.value)
+const runs = useLoad(signal => api.runs(state.projectId, signal, 'succeeded'), () => state.projectId)
 const result = useLoad(signal => api.generation(id.value, signal), () => id.value)
 const action = useAction()
 
-// 若通过 URL 深链刷新进入 /studio?from_query=...，自动从后端恢复完整 Analysis 证据
+const selectedExecRunId = shallowRef('')
+
 watch(
-  fromQueryId,
-  async queryId => {
-    if (!queryId) return
-    if (handoff.context.value?.query_id === queryId) return
-    try {
-      const record = await api.analysisQuery(queryId)
-      handoff.setFromQuery(record)
-    } catch {
-      // 无法恢复时忽略，由用户正常填写需求
+  () => activeTask.data.value,
+  task => {
+    if (task?.execution_run_id) selectedExecRunId.value = task.execution_run_id
+    else if (!selectedExecRunId.value && runs.data.value?.length) {
+      selectedExecRunId.value = runs.data.value[0].id
     }
   },
   { immediate: true },
 )
 
-const analysisContext = computed(() => handoff.context.value)
-const suggestedRequirement = computed(() =>
-  analysisContext.value ? buildSuggestedRequirement(analysisContext.value) : '',
-)
+const hybridTasks = computed(() => (tasks.data.value ?? []).filter(t => t.resolved_intent === 'hybrid'))
+const taskEvidence = computed(() => {
+  const ev = activeTask.data.value?.analysis_evidence
+  if (!ev || typeof ev !== 'object') return null
+  return ev as {
+    session_id?: string
+    query_id?: string
+    question?: string
+    insight_summary?: string
+    generated_sql?: string
+    row_count?: number
+    masked_columns?: string[]
+  }
+})
+const suggestedRequirement = computed(() => {
+  const task = activeTask.data.value
+  if (!task) return ''
+  if (task.confirmed_requirement) return task.confirmed_requirement
+  const q = taskEvidence.value?.question || task.user_prompt
+  const summary = taskEvidence.value?.insight_summary
+  return summary ? `基于只读分析口径「${q}」生成受管迁移方案。\n分析结论：${summary}` : q
+})
+
+const TASK_STATUS_LABEL: Record<string, string> = {
+  created: '已创建',
+  analyzing_source: '源端分析中',
+  awaiting_confirmation: '待用户确认迁移需求',
+  planning_migration: '迁移方案生成中',
+  awaiting_execution: '待冻结/审批/受管执行与对账',
+  reconciling_target: '全表聚合对账中',
+  succeeded: '流程已完成',
+  failed: '失败',
+}
 
 let poll: ReturnType<typeof setTimeout> | undefined
 watch(() => result.data.value, value => {
@@ -55,16 +83,35 @@ watch(() => result.data.value, value => {
 onScopeDispose(() => clearTimeout(poll))
 
 function generate(body: { requirement: string; source_datasource_id: string; target_datasource_id: string }) {
+  const task = activeTask.data.value
+  if (task && task.resolved_intent === 'hybrid' && (task.status === 'awaiting_confirmation' || task.status === 'failed')) {
+    return action.run(
+      () => api.confirmHybridMigration(task.id, {
+        requirement: body.requirement,
+        target_datasource_id: body.target_datasource_id,
+      }),
+      async updated => {
+        await Promise.all([activeTask.reload(), tasks.reload(), history.reload()])
+        if (updated.pipeline_run_id) {
+          await router.push({ path: `/studio/${updated.pipeline_run_id}`, query: { task_id: updated.id } })
+        }
+      },
+      '已确认 Hybrid 迁移需求并生成受管方案，请继续完成版本冻结、双维审批与执行。',
+    )
+  }
   return action.run(
-    () => api.generate({
-      ...body,
-      project_id: state.projectId,
-      analysis_context: analysisContext.value,
-    }),
-    async item => {
-      handoff.clear()
-      await router.push(`/studio/${item.run_id}`)
-    },
+    () => api.generate({ ...body, project_id: state.projectId }),
+    async item => { await router.push(`/studio/${item.run_id}`) },
+  )
+}
+
+function reconcile() {
+  const task = activeTask.data.value
+  if (!task || !selectedExecRunId.value) return
+  return action.run(
+    () => api.reconcileHybridTask(task.id, { execution_run_id: selectedExecRunId.value }),
+    async () => { await Promise.all([activeTask.reload(), tasks.reload()]) },
+    '全表聚合对账流程已完成，请查看下方对账指标与一致性结论。',
   )
 }
 
@@ -74,21 +121,30 @@ function resume(answers: Record<string, string>) {
   })
 }
 
-function select(event: Event) {
+function selectRun(event: Event) {
   const value = (event.target as HTMLSelectElement).value
-  void router.push(value ? `/studio/${value}` : '/studio')
+  void router.push({
+    path: value ? `/studio/${value}` : '/studio',
+    query: taskId.value ? { task_id: taskId.value } : {},
+  })
 }
 
-function clearAnalysisEvidence() {
-  handoff.clear()
-  if (route.query.from_query || route.query.from_session) {
-    void router.replace('/studio')
+function selectTask(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  if (!value) {
+    void router.push(id.value ? `/studio/${id.value}` : '/studio')
+    return
   }
+  const picked = hybridTasks.value.find(t => t.id === value)
+  void router.push({
+    path: picked?.pipeline_run_id ? `/studio/${picked.pipeline_run_id}` : '/studio',
+    query: { task_id: value },
+  })
 }
 </script>
 <template>
-  <PageHeader :title="result.data.value?.status === 'interrupted' ? '还需要补充一些信息' : 'ETLA Studio — 智能迁移'" description="描述目标，检查生成结果，再进入版本与质量配置。">
-    <RouterLink v-if="id" to="/studio" class="btn">新建需求</RouterLink>
+  <PageHeader :title="result.data.value?.status === 'interrupted' ? '还需要补充一些信息' : 'ETLA Studio — 智能迁移与 Hybrid 编排'" description="支持独立迁移生成，以及由 Analysis 发起的 Hybrid 跨引擎编排（分析证据 → 确认规划 → 受管执行 → 全表对账）。">
+    <RouterLink v-if="id || taskId" to="/studio" class="btn">新建独立需求</RouterLink>
   </PageHeader>
   <nav class="tabs">
     <RouterLink to="/studio" class="selected">智能迁移 (ETL)</RouterLink>
@@ -97,55 +153,147 @@ function clearAnalysisEvidence() {
     <RouterLink to="/governance">算子能力</RouterLink>
   </nav>
   <div class="stack">
-    <Feedback :error="action.error.value || result.error.value || sources.error.value || history.error.value" />
-    <section v-if="analysisContext" class="panel stack-sm evidence-card">
+    <Feedback :error="action.error.value || result.error.value || sources.error.value || history.error.value || activeTask.error.value" :success="action.success.value" />
+    <div class="toolbar-row">
+      <label class="history-select">Hybrid 编排任务
+        <select :value="taskId" @change="selectTask">
+          <option value="">独立迁移模式（未关联 Hybrid 任务）</option>
+          <option v-for="t in hybridTasks" :key="t.id" :value="t.id">
+            {{ shortId(t.id) }} · {{ TASK_STATUS_LABEL[t.status] || t.status }} · {{ t.user_prompt.slice(0, 28) }}
+          </option>
+        </select>
+      </label>
+      <label class="history-select">ETL 生成历史
+        <select :value="id" @change="selectRun">
+          <option value="">新建需求</option>
+          <option v-for="item in history.data.value ?? []" :key="item.run_id" :value="item.run_id">
+            {{ item.plan?.name || shortId(item.run_id) }} / {{ statusLabel(item.status) }}
+          </option>
+        </select>
+      </label>
+    </div>
+
+    <section v-if="activeTask.data.value" class="panel stack-sm hybrid-panel">
       <div class="panel-title">
-        <strong>已关联前置 Analysis 只读分析证据</strong>
-        <button type="button" class="btn" @click="clearAnalysisEvidence">清除关联</button>
+        <strong>Hybrid 跨引擎任务 {{ shortId(activeTask.data.value.id) }}</strong>
+        <StatusBadge :status="activeTask.data.value.status" />
       </div>
       <p class="small">
-        会话 <span class="mono">{{ shortId(analysisContext.session_id) }}</span> ·
-        查询 <span class="mono">{{ shortId(analysisContext.query_id) }}</span> ·
-        结果 {{ analysisContext.row_count }} 行
+        当前阶段：<strong>{{ TASK_STATUS_LABEL[activeTask.data.value.status] || activeTask.data.value.status }}</strong>
+        <span v-if="activeTask.data.value.pipeline_run_id"> · 迁移方案 <span class="mono">{{ shortId(activeTask.data.value.pipeline_run_id) }}</span></span>
+        <span v-if="activeTask.data.value.execution_run_id"> · 执行记录 <span class="mono">{{ shortId(activeTask.data.value.execution_run_id) }}</span></span>
       </p>
-      <p class="small"><strong>分析问题：</strong>{{ analysisContext.question }}</p>
-      <p v-if="analysisContext.insight_summary" class="small"><strong>分析结论：</strong>{{ analysisContext.insight_summary }}</p>
-      <details v-if="analysisContext.generated_sql">
-        <summary class="small">查看已验证只读 SQL</summary>
-        <pre class="code-block">{{ analysisContext.generated_sql }}</pre>
-      </details>
-      <p class="small muted">说明：分析证据仅用于辅助迁移规划，生成前请先在左侧确认或修改迁移需求；后续仍须经过版本冻结、门禁校验与双维审批。</p>
+      <Feedback v-if="activeTask.data.value.error" :error="activeTask.data.value.error" />
+
+      <div v-if="taskEvidence" class="sub-card stack-sm">
+        <strong class="small">1. 前置 Analysis 只读证据（复用已验证结果，不重跑分析）</strong>
+        <p class="small"><strong>问题：</strong>{{ taskEvidence.question }}</p>
+        <p v-if="taskEvidence.insight_summary" class="small"><strong>结论：</strong>{{ taskEvidence.insight_summary }}</p>
+        <details v-if="taskEvidence.generated_sql">
+          <summary class="small">查看已验证只读 SQL（查询 {{ shortId(taskEvidence.query_id || '') }}）</summary>
+          <pre class="code-block">{{ taskEvidence.generated_sql }}</pre>
+        </details>
+      </div>
+
+      <div v-if="activeTask.data.value.status === 'awaiting_execution'" class="sub-card stack-sm">
+        <strong class="small">3. 迁移后全表聚合对账（须关联已成功执行的 ExecutionRun）</strong>
+        <p class="small muted">先在「版本与质量 → 审批 → 运行」完成受管执行，然后选择对应成功 ExecutionRun 执行 COUNT / NULL COUNT / SUM 全表聚合对账。</p>
+        <div class="actions">
+          <select v-model="selectedExecRunId">
+            <option value="">选择已成功的 ExecutionRun</option>
+            <option v-for="r in runs.data.value ?? []" :key="r.id" :value="r.id">
+              {{ shortId(r.id) }} · {{ r.environment }} · {{ r.read_rows }} 行
+            </option>
+          </select>
+          <button type="button" class="btn btn-primary" :disabled="action.busy.value || !selectedExecRunId" @click="reconcile">
+            {{ action.busy.value ? '正在对账…' : '执行全表数据对账' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="activeTask.data.value.reconciliation_report" class="sub-card stack-sm">
+        <div class="panel-title">
+          <strong class="small">对账结果（{{ activeTask.data.value.reconciliation_report.source_table }} → {{ activeTask.data.value.reconciliation_report.target_table }}）</strong>
+          <span class="badge" :class="activeTask.data.value.reconciliation_report.consistent ? 'ok' : 'warn'">
+            流程状态：{{ activeTask.data.value.status }} · 数据一致性：{{ activeTask.data.value.reconciliation_report.consistent ? '一致' : '存在差异' }}
+          </span>
+        </div>
+        <div v-if="activeTask.data.value.reconciliation_report.discrepancies?.length" class="discrepancy-box">
+          <strong class="small">检出差异明细：</strong>
+          <ul class="small">
+            <li v-for="(d, idx) in activeTask.data.value.reconciliation_report.discrepancies" :key="idx">{{ d }}</li>
+          </ul>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>指标类型</th><th>源字段</th><th>目标字段</th><th>源端值</th><th>目标端值</th><th>差值</th><th>状态</th></tr>
+            </thead>
+            <tbody>
+              <tr v-if="activeTask.data.value.reconciliation_report.count">
+                <td>COUNT</td>
+                <td>*</td>
+                <td>*</td>
+                <td class="mono">{{ activeTask.data.value.reconciliation_report.count.source ?? '—' }}</td>
+                <td class="mono">{{ activeTask.data.value.reconciliation_report.count.target ?? '—' }}</td>
+                <td class="mono">{{ activeTask.data.value.reconciliation_report.count.delta ?? '—' }}</td>
+                <td>{{ activeTask.data.value.reconciliation_report.count.status === 'unavailable' ? `unavailable (${activeTask.data.value.reconciliation_report.count.reason})` : (activeTask.data.value.reconciliation_report.count.matched ? '一致' : '不一致') }}</td>
+              </tr>
+              <tr v-for="nc in activeTask.data.value.reconciliation_report.null_counts ?? []" :key="'n-' + nc.source_field + nc.target_field">
+                <td>NULL COUNT</td>
+                <td class="mono">{{ nc.source_field }}</td>
+                <td class="mono">{{ nc.target_field }}</td>
+                <td class="mono">{{ nc.source_nulls }}</td>
+                <td class="mono">{{ nc.target_nulls }}</td>
+                <td class="mono">{{ nc.delta }}</td>
+                <td>{{ nc.matched ? '一致' : '不一致' }}</td>
+              </tr>
+              <tr v-for="sm in activeTask.data.value.reconciliation_report.sums ?? []" :key="'s-' + sm.source_field + sm.target_field">
+                <td>SUM</td>
+                <td class="mono">{{ sm.source_field }}</td>
+                <td class="mono">{{ sm.target_field }}</td>
+                <td class="mono">{{ sm.source_sum ?? '—' }}</td>
+                <td class="mono">{{ sm.target_sum ?? '—' }}</td>
+                <td class="mono">{{ sm.delta ?? '—' }}</td>
+                <td>{{ sm.status === 'unavailable' ? `unavailable (${sm.reason || '不可比较'})` : (sm.matched ? '一致' : '不一致') }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
-    <label class="history-select">生成历史
-      <select :value="id" @change="select">
-        <option value="">新建需求</option>
-        <option v-for="item in history.data.value ?? []" :key="item.run_id" :value="item.run_id">{{ item.plan?.name || shortId(item.run_id) }} / {{ statusLabel(item.status) }}</option>
-      </select>
-    </label>
+
     <div class="two-col two-col-left">
       <GenerationForm
         :sources="sources.data.value ?? []"
         :busy="action.busy.value"
         :editable="role === 'maker'"
-        :initial-source-id="analysisContext?.datasource_id"
+        :initial-source-id="activeTask.data.value?.source_datasource_id || undefined"
         :initial-requirement="suggestedRequirement"
         @submit="generate"
       />
       <div class="stack">
-        <EmptyState v-if="result.loading.value && !result.data.value || action.busy.value" title="正在生成方案" description="生成可能需要一些时间。请勿重复提交，已有任务可在生成历史中查询。" loading />
+        <EmptyState v-if="result.loading.value && !result.data.value || action.busy.value" title="正在处理请求" description="方案生成或对账可能需要一些时间，请勿重复提交。" loading />
         <template v-else-if="result.data.value">
           <ClarificationForm v-if="result.data.value.status === 'interrupted'" :key="JSON.stringify(result.data.value.questions)" :questions="result.data.value.questions" :busy="action.busy.value" :editable="role === 'maker'" @submit="resume" />
           <Feedback v-else-if="result.data.value.status === 'unsupported'" :note="result.data.value.unsupported_reason || '当前受管算子无法完成此需求，请调整需求范围。'" />
           <Feedback v-else-if="result.data.value.status === 'failed'" :error="result.data.value.error || '生成失败，请查看需求和数据源配置。'" />
           <PlanPreview v-else :generation="result.data.value" />
         </template>
-        <EmptyState v-else title="从一句需求开始" description="选择已探查的来源和目标，描述要同步的表、字段与处理方式。" />
+        <EmptyState v-else title="从一句需求或 Hybrid 任务开始" description="选择已探查的来源和目标，或从 Analysis 页面发起 Hybrid 编排任务。" />
       </div>
     </div>
-    <Feedback note="生成不等于执行。只有冻结版本、完成双维审批并由操作员提交后，数据作业才会开始。" />
+    <Feedback note="生成不等于执行。所有写入操作必须继续经过版本冻结、门禁校验、双维审批与 Capability 授权执行。" />
   </div>
 </template>
 <style scoped>
-.history-select{max-width:470px}
-.evidence-card{border-left:3px solid #111827}
+.toolbar-row{display:flex;flex-wrap:wrap;gap:16px}
+.history-select{min-width:260px;max-width:470px;flex:1}
+.hybrid-panel{border-left:3px solid #111827}
+.sub-card{background:var(--canvas);border:1px solid var(--line);border-radius:6px;padding:12px}
+.badge{font-size:12px;padding:3px 8px;border-radius:4px;font-weight:600}
+.badge.ok{background:#dcfce7;color:#166534}
+.badge.warn{background:#fef3c7;color:#92400e}
+.discrepancy-box{background:#fef2f2;border:1px solid #fecaca;border-radius:6px;padding:10px 12px;color:#991b1b}
+.discrepancy-box ul{margin:6px 0 0;padding-left:18px}
 </style>

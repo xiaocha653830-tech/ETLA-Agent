@@ -180,8 +180,11 @@ npm run build         # vue-tsc --noEmit && vite build
 
 ## 当前实现状态与验证边界
 
-截至 **2026-12-14**：
-- **P0 Analysis 安全边界**：`sqlglot` AST 只读网关、空白名单 fail-closed、Session 绑定与重校验 `MetadataProfile`、独立只读账号约束、PostgreSQL/MySQL/Doris/SQLite 分方言只读与超时 fail-closed、事务强制回滚与 L3/L4 动态脱敏均已落地并完成安全对抗测试。
+截至 **2026-12-15**（已完成功能收口，进入系统学习阶段）：
+- **P0 Analysis 安全边界与线程安全**：`sqlglot` AST 只读网关、空白名单 fail-closed、Session 绑定与重校验 `MetadataProfile`、独立只读账号约束、PostgreSQL/MySQL/Doris/SQLite 分方言只读与超时 fail-closed、AST 敏感列投影别名脱敏、权限错误快速失败，以及 SSE 后台线程独立 SQLAlchemy Session 隔离与资源释放均已落地并测试通过。
 - **P1 Data Intelligence 生产链路**：`POST /datasources/{id}/profile` 自动触发语义与安全值域索引（L3/L4 严格拦截），`POST /pipelines/generate` 自动装配 `MappingCandidateRetriever` 与安全值域证据并注入 Plan Prompt，支持 `OpenAICompatibleEmbeddingClient`、Overlay 维护与按 Profile 版本清理。
-- **P1 Unified Orchestrator & 前端闭环**：`/api/v1/orchestrator/*` 支持 `analysis` / `migration` / `hybrid`（含用户确认与目标端对账）和断点恢复；前端实现真实 SSE 阶段推流消费、SVG 折线图渲染及携带完整 `AnalysisEvidenceContext`（含 URL 刷新恢复）发起 ETL 迁移的交互闭环。
-- **验证声明**：离线自动化套件覆盖核心安全边界与双引擎闭环逻辑；真实外部集群（MySQL / Doris / PostgreSQL / Qdrant / Elasticsearch / Embedding / DeepSeek）部署上线前需按 [`docs/ETLA-IMPLEMENTATION-STATUS.md`](docs/ETLA-IMPLEMENTATION-STATUS.md) 执行一轮真实环境冒烟验证。
+- **P1 Unified Orchestrator 与前端统一闭环**：
+  - 独立分析（Analysis）、独立迁移（Studio）与跨引擎 Hybrid 编排（`POST /orchestrator/tasks/from-analysis` 复用已有成功分析结果 → Studio 确认需求生成受管 Plan → 原有冻结/审批/执行 → 基于真实 `ExecutionRun` 的 `COUNT / NULL COUNT / SUM` 全表聚合对账）三条路径清晰统一，支持 URL `?task_id=...` 刷新恢复。
+  - 前端实现真实 SSE 阶段推流消费、SVG 折线图渲染及完整的 Hybrid 状态与对账差异明细展示。
+- **P2 基础 CI**：已提供 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，自动执行离线 `pytest`、`ruff`、Alembic 单头检查、前端 `vitest`、`vue-tsc` 与 `vite build`。
+- **验证声明**：离线自动化套件与本地 PostgreSQL (`etla_demo_dw`) + 真实大模型 5 轮问数已实测通过；真实外部集群（MySQL / Doris / SeaTunnel / Qdrant / Elasticsearch / Embedding 服务）需按 [`docs/ETLA-IMPLEMENTATION-STATUS.md`](docs/ETLA-IMPLEMENTATION-STATUS.md) 在具备外部环境时单独冒烟，CI 不伪称已覆盖外部集群。

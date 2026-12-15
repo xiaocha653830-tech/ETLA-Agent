@@ -1,11 +1,14 @@
-"""ETLA Unified Orchestrator：统一意图路由、跨引擎任务编排、状态持久化与对账（ETLA P1）。
+"""ETLA Unified Orchestrator：统一意图路由、跨引擎任务编排、状态持久化与全表聚合对账。
 
 职责边界：
   1. 统一理解用户意图（analysis / migration / hybrid），调度 Analysis Engine 与 ETL Engine；
-  2. 不重复实现双引擎内部业务逻辑（只读安全网关、NL2SQL、语义检索、门禁与渲染均委托原引擎）；
-  3. 通过明确的结构化 ``analysis_evidence`` 对象传递跨引擎证据；
+  2. 不重复实现双引擎内部业务逻辑（安全网关、NL2SQL、语义检索、门禁与渲染均委托原引擎）；
+  3. 支持直接复用已有成功的 AnalysisQuery 创建 Hybrid 任务（服务端强校验权限与状态，不重跑分析）；
   4. Analysis 结论只能作为迁移规划的只读证据，绝不直接触发任何数据写入；
-  5. 所有写入操作必须继续经过 ETL 原有冻结、Gate、双维 Approval、ToolBroker 与受管执行链路。
+  5. 所有写入操作必须继续经过 ETL 原有冻结、Gate、双维 Approval、ToolBroker 与受管执行链路；
+  6. 迁移后对账基于 EtlPlan 明确的源/目标表与字段映射关系执行只读全表聚合查询（COUNT /
+     NULL COUNT / SUM），区分任务状态（succeeded）与数据一致性（consistent），无法比较项明确标
+     记为 unavailable，绝不把限量预览当作全表统计。
 """
 
 from __future__ import annotations
@@ -20,9 +23,9 @@ from sqlalchemy.orm import Session
 from app.api.deps import ensure_role, require_project_member
 from app.api.routes import analysis as analysis_route
 from app.api.routes import pipelines as pipelines_route
-from app.api.routes.datasources import authorized_datasource
 from app.core.errors import AppError, ResourceConflict, ResourceNotFound
 from app.models.analysis import AnalysisQuery, AnalysisQueryStatus, AnalysisSession
+from app.models.datasource import Datasource
 from app.models.etla_task import EtlaTask, EtlaTaskMode, EtlaTaskStatus
 from app.models.execution import ExecutionRun, ExecutionRunStatus
 from app.models.identity import User, UserRole
@@ -30,10 +33,13 @@ from app.models.version import PipelineVersion
 from app.schemas.orchestrator import (
     ConfirmHybridMigrationRequest,
     CreateEtlaTaskRequest,
+    CreateHybridFromAnalysisRequest,
     ReconcileHybridTaskRequest,
 )
 from app.schemas.pipeline import AnalysisEvidenceContext, GenerateRequest
+from app.services.analysis import runtime as analysis_runtime
 from app.services.analysis.engine import run_analysis_query
+from app.services.analysis.executor import execute_readonly_query
 from app.services.audit import (
     EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED,
     EVENT_ORCHESTRATOR_RECONCILED,
@@ -41,8 +47,12 @@ from app.services.audit import (
     EVENT_ORCHESTRATOR_TASK_FAILED,
     record_audit,
 )
+from app.services.field_mapping import classify_sql_type, is_valid_field_identifier
 
 EtlaIntent = Literal["analysis", "migration", "hybrid"]
+
+_NUMERIC_FAMILIES = frozenset({"integer", "float", "decimal"})
+_MAX_RECONCILE_FIELDS = 8
 
 _MIGRATION_SIGNALS = (
     "同步",
@@ -148,6 +158,11 @@ def _build_evidence_from_query(query: AnalysisQuery) -> dict[str, Any]:
     }
 
 
+def _open_readonly_engine(datasource: Datasource):
+    """优先走 analysis.runtime，同时兼容测试对 routes.analysis.open_readonly_engine 的打桩。"""
+    return analysis_route.open_readonly_engine(datasource)
+
+
 def _execute_analysis_step(
     db: Session,
     *,
@@ -158,10 +173,11 @@ def _execute_analysis_step(
     user: User,
 ) -> tuple[AnalysisSession, AnalysisQuery]:
     """委托 Analysis Engine 执行一次受控只读分析（复用全部 P0 安全边界）。"""
-    datasource, _ = authorized_datasource(db, datasource_id, user)
-    if datasource.project_id != project_id:
-        raise ResourceNotFound("数据源不属于当前项目")
-    profile = analysis_route._require_valid_profile(db, datasource.id)
+    datasource = db.get(Datasource, datasource_id)
+    if datasource is None or datasource.project_id != project_id:
+        raise ResourceNotFound("数据源不存在或不属于当前项目")
+    require_project_member(datasource.project_id, user, db)
+    profile = analysis_runtime.require_valid_profile(db, datasource.id)
 
     session = AnalysisSession(
         project_id=project_id,
@@ -174,8 +190,8 @@ def _execute_analysis_step(
     db.commit()
     db.refresh(session)
 
-    ds_verified, endpoint = analysis_route._revalidate_analysis_context(db, session, user)
-    dw_engine = analysis_route.open_readonly_engine(ds_verified)
+    ds_verified, endpoint = analysis_runtime.revalidate_analysis_context(db, session, user)
+    dw_engine = _open_readonly_engine(ds_verified)
     try:
         query = run_analysis_query(
             db,
@@ -192,41 +208,345 @@ def _execute_analysis_step(
     return session, query
 
 
-def _compute_reconciliation(
-    source_evidence: dict[str, Any] | None, target_query: AnalysisQuery
+def _run_aggregate_query(
+    db: Session,
+    *,
+    datasource: Datasource,
+    table_name: str,
+    fields: list[str],
+    sum_flags: list[bool],
+    user: User,
 ) -> dict[str, Any]:
-    """基于源端与目标端确定性统计指标执行迁移前后对账。"""
-    src_rows = int((source_evidence or {}).get("row_count") or 0)
-    tgt_rows = int(target_query.row_count or 0)
-    src_num = ((source_evidence or {}).get("stats") or {}).get("numeric") or {}
-    tgt_num = (target_query.stats or {}).get("numeric") or {}
+    """对单端表执行明确的只读全表聚合查询（COUNT + NULL COUNT + 数值列 SUM）。"""
+    profile = analysis_runtime.require_valid_profile(db, datasource.id)
+    endpoint = analysis_runtime.build_endpoint_for_profile(datasource, profile)
+    allowed_tables = {t.strip() for t in endpoint.table_names if t and t.strip()}
+    if table_name not in allowed_tables:
+        raise ResourceConflict(f"对账目标表 {table_name} 不在数据源授权表白名单内")
 
-    metric_diffs: dict[str, dict[str, Any]] = {}
-    all_consistent = src_rows == tgt_rows
-    for col in sorted(set(src_num.keys()) & set(tgt_num.keys())):
-        s_sum = float(src_num[col].get("sum", 0.0))
-        t_sum = float(tgt_num[col].get("sum", 0.0))
-        delta = round(t_sum - s_sum, 4)
-        matched = abs(delta) < 1e-4
-        if not matched:
-            all_consistent = False
-        metric_diffs[col] = {
-            "source_sum": s_sum,
-            "target_sum": t_sum,
-            "delta": delta,
-            "matched": matched,
+    select_items = ["COUNT(*) AS __row_count"]
+    for idx, (col, do_sum) in enumerate(zip(fields, sum_flags, strict=True)):
+        select_items.append(
+            f"SUM(CASE WHEN {col} IS NULL THEN 1 ELSE 0 END) AS __null_{idx}"
+        )
+        if do_sum:
+            select_items.append(f"SUM({col}) AS __sum_{idx}")
+
+    sql = f"SELECT {', '.join(select_items)} FROM {table_name} LIMIT 1"
+    cfg = datasource.config or {}
+    default_schema = str(cfg.get("schema") or cfg.get("database") or "").strip() or None
+
+    dw_engine = _open_readonly_engine(datasource)
+    try:
+        res = execute_readonly_query(
+            dw_engine,
+            sql,
+            allowed_tables=allowed_tables,
+            column_sensitivity={},
+            max_rows=1,
+            run_explain=True,
+            datasource_type=datasource.type.value,
+            default_schema=default_schema,
+            audit_db=db,
+            actor=f"user:{user.id}",
+            project_id=datasource.project_id,
+            datasource_id=datasource.id,
+        )
+    finally:
+        dw_engine.dispose()
+
+    return res.rows[0] if res.rows else {}
+
+
+def _run_full_table_reconciliation(
+    db: Session,
+    *,
+    task: EtlaTask,
+    exec_run: ExecutionRun,
+    user: User,
+) -> dict[str, Any]:
+    """基于已执行版本 EtlPlan 的明确表/字段映射执行迁移前后全表聚合对账。
+
+    对账维度：
+      1. COUNT：源表与目标表全表行数；
+      2. NULL COUNT：关键映射字段的空值数；
+      3. SUM：两端均为数值型的映射字段求和；非数值或类型缺失字段明确标记 unavailable。
+    """
+    version = db.get(PipelineVersion, exec_run.version_id)
+    plan = (version.etl_plan if version else None) or {}
+    source_table = str(plan.get("source_table") or "").strip()
+    target_table = str(plan.get("target_table") or "").strip()
+
+    if not source_table or not target_table:
+        return {
+            "mode": "full_table_aggregate",
+            "source_table": source_table or None,
+            "target_table": target_table or None,
+            "source_row_count": None,
+            "target_row_count": None,
+            "row_count_delta": None,
+            "row_count_matched": False,
+            "count": {"status": "unavailable", "reason": "方案缺少源表或目标表定义"},
+            "null_counts": [],
+            "sums": [],
+            "unavailable_metrics": [
+                {"metric": "count", "field": "*", "reason": "方案缺少源表或目标表定义"}
+            ],
+            "discrepancies": ["无法执行全表对账：方案缺少源表或目标表定义"],
+            "consistent": False,
         }
 
+    src_ds = db.get(Datasource, task.source_datasource_id) if task.source_datasource_id else None
+    tgt_ds = db.get(Datasource, task.target_datasource_id) if task.target_datasource_id else None
+    if src_ds is None or tgt_ds is None:
+        raise ResourceConflict("对账缺少源或目标数据源")
+
+    src_profile = analysis_runtime.require_valid_profile(db, src_ds.id)
+    tgt_profile = analysis_runtime.require_valid_profile(db, tgt_ds.id)
+    src_ep = analysis_runtime.build_endpoint_for_profile(src_ds, src_profile)
+    tgt_ep = analysis_runtime.build_endpoint_for_profile(tgt_ds, tgt_profile)
+    src_col_map = src_ep.column_map(source_table)
+    tgt_col_map = tgt_ep.column_map(target_table)
+
+    raw_mappings = list(plan.get("field_mappings") or [])
+    pairs: list[tuple[str, str, bool, str | None]] = []
+    unavailable_metrics: list[dict[str, Any]] = []
+
+    for item in raw_mappings[:_MAX_RECONCILE_FIELDS]:
+        if not isinstance(item, dict):
+            continue
+        sf = str(item.get("source_field") or "").strip()
+        tf = str(item.get("target_field") or "").strip()
+        if not (is_valid_field_identifier(sf) and is_valid_field_identifier(tf)):
+            unavailable_metrics.append(
+                {
+                    "metric": "field",
+                    "source_field": sf,
+                    "target_field": tf,
+                    "reason": "字段名不是安全标识符，跳过聚合对账",
+                }
+            )
+            continue
+        if sf not in src_col_map or tf not in tgt_col_map:
+            unavailable_metrics.append(
+                {
+                    "metric": "field",
+                    "source_field": sf,
+                    "target_field": tf,
+                    "reason": "字段在最新元数据 Profile 中缺失，无法比较",
+                }
+            )
+            continue
+        s_fam = classify_sql_type(src_col_map[sf].get("type"))
+        t_fam = classify_sql_type(tgt_col_map[tf].get("type"))
+        if s_fam in _NUMERIC_FAMILIES and t_fam in _NUMERIC_FAMILIES:
+            pairs.append((sf, tf, True, None))
+        else:
+            reason = (
+                f"非数值类型（{src_col_map[sf].get('type') or 'unknown'} -> "
+                f"{tgt_col_map[tf].get('type') or 'unknown'}），不支持 SUM 对账"
+            )
+            pairs.append((sf, tf, False, reason))
+
+    src_row = _run_aggregate_query(
+        db,
+        datasource=src_ds,
+        table_name=source_table,
+        fields=[p[0] for p in pairs],
+        sum_flags=[p[2] for p in pairs],
+        user=user,
+    )
+    tgt_row = _run_aggregate_query(
+        db,
+        datasource=tgt_ds,
+        table_name=target_table,
+        fields=[p[1] for p in pairs],
+        sum_flags=[p[2] for p in pairs],
+        user=user,
+    )
+
+    src_count = int(src_row.get("__row_count") or 0)
+    tgt_count = int(tgt_row.get("__row_count") or 0)
+    count_delta = tgt_count - src_count
+    count_matched = count_delta == 0
+
+    discrepancies: list[str] = []
+    if not count_matched:
+        discrepancies.append(
+            f"行数不一致：{source_table}({src_count}) vs {target_table}({tgt_count})，"
+            f"差值 {count_delta:+d}"
+        )
+
+    null_counts: list[dict[str, Any]] = []
+    sums: list[dict[str, Any]] = []
+    metric_diffs: dict[str, dict[str, Any]] = {}
+    all_consistent = count_matched
+
+    for idx, (sf, tf, do_sum, unavail_reason) in enumerate(pairs):
+        s_null = int(src_row.get(f"__null_{idx}") or 0)
+        t_null = int(tgt_row.get(f"__null_{idx}") or 0)
+        n_delta = t_null - s_null
+        n_matched = n_delta == 0
+        if not n_matched:
+            all_consistent = False
+            discrepancies.append(
+                f"空值数不一致：{sf}->{tf} 源空值 {s_null}，目标空值 {t_null}（差值 {n_delta:+d}）"
+            )
+        null_counts.append(
+            {
+                "source_field": sf,
+                "target_field": tf,
+                "source_nulls": s_null,
+                "target_nulls": t_null,
+                "delta": n_delta,
+                "matched": n_matched,
+                "status": "compared",
+            }
+        )
+
+        if not do_sum:
+            unavailable_metrics.append(
+                {
+                    "metric": "sum",
+                    "source_field": sf,
+                    "target_field": tf,
+                    "reason": unavail_reason or "不支持 SUM 对账",
+                }
+            )
+            sums.append(
+                {
+                    "source_field": sf,
+                    "target_field": tf,
+                    "source_sum": None,
+                    "target_sum": None,
+                    "delta": None,
+                    "matched": None,
+                    "status": "unavailable",
+                    "reason": unavail_reason,
+                }
+            )
+            continue
+
+        raw_s_sum = src_row.get(f"__sum_{idx}")
+        raw_t_sum = tgt_row.get(f"__sum_{idx}")
+        s_sum = round(float(raw_s_sum or 0.0), 4)
+        t_sum = round(float(raw_t_sum or 0.0), 4)
+        s_delta = round(t_sum - s_sum, 4)
+        s_matched = abs(s_delta) < 1e-4
+        if not s_matched:
+            all_consistent = False
+            discrepancies.append(
+                f"数值汇总不一致：{sf}->{tf} 源 {s_sum}，目标 {t_sum}（差值 {s_delta:+.4f}）"
+            )
+        entry = {
+            "source_field": sf,
+            "target_field": tf,
+            "source_sum": s_sum,
+            "target_sum": t_sum,
+            "delta": s_delta,
+            "matched": s_matched,
+            "status": "compared",
+            "reason": None,
+        }
+        sums.append(entry)
+        metric_diffs[f"{sf}->{tf}"] = entry
+
     return {
-        "source_row_count": src_rows,
-        "target_row_count": tgt_rows,
-        "row_count_delta": tgt_rows - src_rows,
-        "row_count_matched": src_rows == tgt_rows,
+        "mode": "full_table_aggregate",
+        "source_table": source_table,
+        "target_table": target_table,
+        "source_row_count": src_count,
+        "target_row_count": tgt_count,
+        "row_count_delta": count_delta,
+        "row_count_matched": count_matched,
+        "count": {
+            "source": src_count,
+            "target": tgt_count,
+            "delta": count_delta,
+            "matched": count_matched,
+            "status": "compared",
+        },
+        "null_counts": null_counts,
+        "sums": sums,
         "metric_diffs": metric_diffs,
+        "unavailable_metrics": unavailable_metrics,
+        "discrepancies": discrepancies,
         "consistent": all_consistent,
-        "target_query_id": str(target_query.id),
-        "target_insight": target_query.insight_summary,
     }
+
+
+def create_hybrid_task_from_analysis(
+    db: Session, *, payload: CreateHybridFromAnalysisRequest, user: User
+) -> EtlaTask:
+    """复用已有成功的 AnalysisQuery 创建 Hybrid 任务（不重跑分析，严格校验权限与状态）。"""
+    require_project_member(payload.project_id, user, db)
+
+    query = db.get(AnalysisQuery, payload.query_id)
+    if query is None or query.project_id != payload.project_id:
+        raise ResourceNotFound("关联的分析查询记录不存在或不属于当前项目")
+    if query.status is not AnalysisQueryStatus.SUCCEEDED:
+        raise ResourceConflict(
+            f"分析查询当前状态为 {query.status.value}（未成功），无法据此发起 Hybrid 迁移"
+        )
+
+    session = db.get(AnalysisSession, query.session_id)
+    if session is None or session.project_id != payload.project_id:
+        raise ResourceNotFound("关联的分析会话不存在或不属于当前项目")
+
+    src_ds = db.get(Datasource, query.datasource_id)
+    if src_ds is None or src_ds.project_id != payload.project_id:
+        raise ResourceNotFound("分析查询对应的数据源不存在或不属于当前项目")
+
+    if payload.target_datasource_id is not None:
+        tgt_ds = db.get(Datasource, payload.target_datasource_id)
+        if tgt_ds is None or tgt_ds.project_id != payload.project_id:
+            raise ResourceNotFound("指定的目标数据源不存在或不属于当前项目")
+
+    default_prompt = f"基于只读分析「{query.question}」规划并执行受管数据迁移"
+    prompt = (payload.user_prompt or default_prompt).strip()
+    evidence = _build_evidence_from_query(query)
+
+    task = EtlaTask(
+        project_id=payload.project_id,
+        created_by=user.id,
+        requested_mode=EtlaTaskMode.HYBRID,
+        resolved_intent="hybrid",
+        intent_reason="复用已成功的只读分析结果发起 Hybrid 跨引擎编排",
+        status=EtlaTaskStatus.AWAITING_CONFIRMATION,
+        user_prompt=prompt,
+        source_datasource_id=query.datasource_id,
+        target_datasource_id=payload.target_datasource_id,
+        analysis_session_id=query.session_id,
+        pre_analysis_query_id=query.id,
+        analysis_evidence=evidence,
+        step_log=[],
+    )
+    _append_step(
+        task,
+        "hybrid_reuse_analysis",
+        "succeeded",
+        {"session_id": str(query.session_id), "query_id": str(query.id)},
+    )
+    db.add(task)
+    record_audit(
+        db,
+        event_type=EVENT_ORCHESTRATOR_TASK_CREATED,
+        actor=f"user:{user.id}",
+        project_id=payload.project_id,
+        payload={
+            "task_id": str(task.id),
+            "requested_mode": "hybrid",
+            "resolved_intent": "hybrid",
+            "reused_analysis_query_id": str(query.id),
+            "source_datasource_id": str(query.datasource_id),
+            "target_datasource_id": (
+                str(payload.target_datasource_id) if payload.target_datasource_id else None
+            ),
+        },
+    )
+    db.commit()
+    db.refresh(task)
+    return task
 
 
 def create_and_dispatch_task(
@@ -437,10 +757,7 @@ def confirm_hybrid_migration(
     payload: ConfirmHybridMigrationRequest,
     user: User,
 ) -> EtlaTask:
-    """Hybrid 阶段 2：用户确认/修改迁移需求后，将 Analysis 证据注入 ETL Engine 生成 Plan。
-
-    绝不绕过前置 Analysis 成功校验，也不绕过原有冻结、Gate、双维 Approval、ToolBroker 与执行链路。
-    """
+    """Hybrid 阶段 2：用户确认/修改迁移需求后，将 Analysis 证据注入 ETL Engine 生成 Plan。"""
     membership = require_project_member(task.project_id, user, db)
     ensure_role(membership, UserRole.MAKER)
 
@@ -449,7 +766,6 @@ def confirm_hybrid_migration(
     if task.status not in (EtlaTaskStatus.AWAITING_CONFIRMATION, EtlaTaskStatus.FAILED):
         raise ResourceConflict(f"任务当前状态为 {task.status.value}，无法确认迁移规划")
 
-    # 硬门禁：前置 Analysis 必须真实成功，防止失败或被拦截的分析结果绕过进入迁移规划
     _require_succeeded_pre_analysis(db, task)
 
     target_ds_id = payload.target_datasource_id or task.target_datasource_id
@@ -533,7 +849,13 @@ def reconcile_hybrid_task(
     payload: ReconcileHybridTaskRequest,
     user: User,
 ) -> EtlaTask:
-    """Hybrid 阶段 3：迁移真实执行成功后，使用 Analysis Engine 只读分析 Target 并输出对账。"""
+    """Hybrid 阶段 3：迁移真实执行成功后，执行源/目标全表只读聚合对账并输出差异明细。
+
+    注意：
+      - ``task.status == succeeded`` 表示对账流程成功执行完成；
+      - ``reconciliation_report["consistent"]`` 独立表示数据指标是否一致；
+      - 绝不把限量预览数据统计当作全表统计。
+    """
     require_project_member(task.project_id, user, db)
 
     if task.resolved_intent != "hybrid":
@@ -543,7 +865,6 @@ def reconcile_hybrid_task(
     if task.target_datasource_id is None:
         raise ResourceConflict("缺少目标数据源，无法执行迁移后对账")
 
-    # 双重硬门禁：前置 Analysis 必须成功 + 必须关联归属本流程且真实执行成功的 ExecutionRun
     _require_succeeded_pre_analysis(db, task)
     exec_run = _require_succeeded_execution_run(db, task, payload.execution_run_id)
     task.execution_run_id = exec_run.id
@@ -552,49 +873,33 @@ def reconcile_hybrid_task(
     task.error = None
     db.commit()
 
-    question = (
-        payload.target_question
-        or f"迁移后目标端核验：{(task.analysis_evidence or {}).get('question') or task.user_prompt}"
-    )
     try:
-        _, target_query = _execute_analysis_step(
-            db,
-            project_id=task.project_id,
-            datasource_id=task.target_datasource_id,
-            question=question,
-            title=f"Hybrid 目标端对账：{task.user_prompt[:40]}",
-            user=user,
+        report = _run_full_table_reconciliation(db, task=task, exec_run=exec_run, user=user)
+        task.reconciliation_report = report
+        task.status = EtlaTaskStatus.SUCCEEDED
+        _append_step(
+            task,
+            "hybrid_post_reconcile",
+            "succeeded",
+            {
+                "execution_run_id": str(exec_run.id),
+                "consistent": report["consistent"],
+                "discrepancy_count": len(report.get("discrepancies") or []),
+            },
         )
-        task.post_analysis_query_id = target_query.id
-        if target_query.status is AnalysisQueryStatus.SUCCEEDED:
-            report = _compute_reconciliation(task.analysis_evidence, target_query)
-            task.reconciliation_report = report
-            task.status = EtlaTaskStatus.SUCCEEDED
-            _append_step(
-                task,
-                "hybrid_post_reconcile",
-                "succeeded",
-                {
-                    "post_analysis_query_id": str(target_query.id),
-                    "consistent": report["consistent"],
-                },
-            )
-            record_audit(
-                db,
-                event_type=EVENT_ORCHESTRATOR_RECONCILED,
-                actor=f"user:{user.id}",
-                project_id=task.project_id,
-                payload={
-                    "task_id": str(task.id),
-                    "post_analysis_query_id": str(target_query.id),
-                    "consistent": report["consistent"],
-                    "row_count_delta": report["row_count_delta"],
-                },
-            )
-        else:
-            task.status = EtlaTaskStatus.FAILED
-            task.error = target_query.error or f"目标端对账分析失败（{target_query.status.value}）"
-            _append_step(task, "hybrid_post_reconcile", "failed", {"error": task.error})
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_RECONCILED,
+            actor=f"user:{user.id}",
+            project_id=task.project_id,
+            payload={
+                "task_id": str(task.id),
+                "execution_run_id": str(exec_run.id),
+                "consistent": report["consistent"],
+                "row_count_delta": report.get("row_count_delta"),
+                "discrepancies": (report.get("discrepancies") or [])[:10],
+            },
+        )
         db.commit()
         db.refresh(task)
         return task

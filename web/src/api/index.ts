@@ -50,7 +50,10 @@ export const api = {
   runAnalysisQuery: (session: string, question: string) => request<AnalysisQuery>(`/analysis/sessions/${id(session)}/query`, { method: 'POST', body: { question }, timeout: 180_000 }),
   runAnalysisQueryStream: (session: string, question: string, onEvent: (frame: SseEventFrame) => void, signal?: AbortSignal) => streamSse(`/analysis/sessions/${id(session)}/query/stream`, { question }, onEvent, { signal }),
   orchestratorTasks: (project: string, signal?: AbortSignal) => request<EtlaTask[]>(`/orchestrator/tasks?${list(project)}`, { signal }),
+  orchestratorTask: (taskId: string, signal?: AbortSignal) => request<EtlaTask>(`/orchestrator/tasks/${id(taskId)}`, { signal }),
   createOrchestratorTask: (body: { project_id: string; user_prompt: string; mode?: 'auto' | 'analysis' | 'migration' | 'hybrid'; source_datasource_id?: string; target_datasource_id?: string; analysis_question?: string }) => request<EtlaTask>('/orchestrator/tasks', { method: 'POST', body, timeout: 180_000 }),
+  createHybridTaskFromAnalysis: (body: { project_id: string; query_id: string; target_datasource_id?: string; user_prompt?: string }) => request<EtlaTask>('/orchestrator/tasks/from-analysis', { method: 'POST', body }),
   confirmHybridMigration: (taskId: string, body: { requirement?: string; target_datasource_id?: string }) => request<EtlaTask>(`/orchestrator/tasks/${id(taskId)}/confirm-migration`, { method: 'POST', body, timeout: 180_000 }),
   reconcileHybridTask: (taskId: string, body: { execution_run_id?: string; target_question?: string }) => request<EtlaTask>(`/orchestrator/tasks/${id(taskId)}/reconcile`, { method: 'POST', body, timeout: 180_000 }),
+  retryOrchestratorTask: (taskId: string) => request<EtlaTask>(`/orchestrator/tasks/${id(taskId)}/retry`, { method: 'POST', timeout: 180_000 }),
 }
