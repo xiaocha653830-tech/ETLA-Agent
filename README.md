@@ -11,7 +11,7 @@
 
 **ETLA-Agent** 是一个面向 **Agent Application Development** 学习与工程实践的开源全栈项目（MVP 定位，非企业商业级生产套件）。
 
-它试图解决一个在数据工程中非常常见的痛点：**「先看清数据，再安全搬运数据，最后验证搬运结果」**。传统的 ETL 工具只管数据搬运，而独立的 NL2SQL 工具只管查数，二者割裂。ETLA-Agent 将两套能力收口到同一个平台：
+它试图解决数据工程中一个常见痛点：**「先看清数据，再安全搬运数据，最后验证搬运结果」**。传统 ETL 工具只管数据搬运，独立 NL2SQL 工具只管查数，二者割裂。ETLA-Agent 将两套能力收口到同一个平台：
 
 - **Extract / Transform / Load（ETL Engine）**：用自然语言生成受控的数据迁移方案（`EtlPlan` + SeaTunnel HOCON 配置），并在真正写库前强制经过静态门禁、不可变版本冻结、数据/安全双维人工审批、Ed25519 单次能力令牌授权与预算监督。
 - **Analysis（Analysis Engine）**：与 ETL 并列运行，支持对任意已探查数据源执行只读自然语言问数（NL2SQL）、`sqlglot` AST 安全网关拦截、分方言只读超时控制、L3/L4 敏感列动态脱敏、确定性统计与声明式图表。
@@ -44,9 +44,143 @@
 
 ---
 
-## 2. 整体架构
+## 2. 系统全貌
 
-下图展示真实代码中的模块依赖与数据流向（虚线表示通过配置切换的可选外部基础设施，默认离线运行使用内存同构实现）：
+在进入技术细节和代码目录之前，先用一张五层业务全貌图建立整体认知：
+
+```mermaid
+flowchart TB
+    L1["1. 前端展示层 · Frontend (Vue 3)\nAnalysis Workspace / Studio / Runs / Governance"]
+    L2["2. API 接入层 · FastAPI (/api/v1)\n认证、项目级 RBAC、参数校验、路由分发"]
+
+    subgraph L3["3. 核心业务层 · Core Business Layer"]
+        direction TB
+        UORC["Unified Orchestrator\n跨引擎业务协调 (analysis / migration / hybrid)"]
+        subgraph ENGINES["并列双引擎"]
+            direction LR
+            ENG_A["Analysis Engine\n受控只读自然语言问数"]
+            ENG_E["ETL Engine\n迁移方案生成与治理"]
+        end
+        DI_CAP["Data Intelligence（底层共享数据认知能力）\nMetadataProfile + SemanticOverlay + 向量/值域检索"]
+        UORC --> ENG_A & ENG_E
+        ENG_A & ENG_E --> DI_CAP
+    end
+
+    L4["4. 异步执行层 · Execution Layer\nOutbox / Celery Beat & Worker / Apache SeaTunnel"]
+    L5["5. 基础设施层 · Infrastructure Layer\nPostgreSQL / Redis / Qdrant / Elasticsearch / Source & Target DB"]
+
+    L1 --> L2 --> L3 --> L4 --> L5
+    L3 --> L5
+```
+
+**阅读后续章节前，请先明确这四个边界关系：**
+
+1. **Analysis Engine 与 ETL Engine 是并列关系**：Analysis 不是 ETL 的固定末端步骤，既可以独立分析源端/目标端，也可以为迁移提供前置证据与后置对账。
+2. **Data Intelligence 是底层共享能力，不是第三套业务引擎**：它沉淀元数据探查快照与业务语义索引，供 Analysis（Schema 上下文、敏感级脱敏）和 ETL（异构字段映射候选）共同消费。
+3. **系统中有两个名字相近但职责完全不同的 Orchestrator**：
+
+| 文件 | 模块定位 | 核心职责 |
+| --- | --- | --- |
+| `api/app/services/etla_orchestrator.py` | **Unified Orchestrator** | 跨 Analysis 与 ETL 的业务流程协调（`EtlaTask` 状态机、复用分析证据、触发对账），不替代 ETL 内部编排。 |
+| `api/app/services/orchestrator.py` | **ETL LangGraph 状态机** | 仅负责 ETL 方案生成内部流程（需求解析 → 澄清断点 → 算子匹配 → Plan/HOCON 渲染 → 门禁反思修复）。 |
+
+4. **Celery / Outbox / SeaTunnel 属于异步执行基础设施**：它们只负责把已经审批通过的迁移任务可靠地投递并执行到数据面，与 Analysis/ETL 业务逻辑分层解耦。
+
+---
+
+## 3. 核心业务模块
+
+### 3.1 Data Intelligence（共享元数据与语义检索）
+
+- **输入**：`MetadataProfile`（数据库探查快照）+ 可选 `SemanticOverlay`（人工业务词典）+ 租户/项目四维作用域（`MetadataScope`）。
+- **处理链路**：
+  `MetadataProfile` → `merge_profile_with_overlay()`（合并物理列与业务别名/描述，仅提取 L1/L2 低基数样本并二次 PII 复核）→ `UnifiedColumnDoc` → `EmbeddingClient.embed_texts()`（多 Facet 向量化：列名/描述/别名）→ 写入 `ColumnSemanticStore` 与 `ValueCatalogStore` → `MappingCandidateRetriever.retrieve()`（四路信号：确定性同名预匹配 + 词法相似度 + 向量语义召回 + L1/L2 值域重合度，并叠加类型兼容性推荐受控转换）。
+- **输出**：`MappingCandidateMatrix`，通过 `.to_prompt_text()` 注入 ETL `generate_plan` 的 LLM Prompt，**仅作为候选证据**，最终字段映射仍须经 LLM 裁决与确定性 Gate 校验。
+
+**关键区分与真实配置状态：**
+
+| 概念 / 组件 | 职责与当前代码真实状态 |
+| --- | --- |
+| `MetadataProfile` | 数据库实时只读探查落库的**唯一物理真值**（表名、列名、类型、L1–L4 敏感分级、脱敏样本）。 |
+| `SemanticOverlay` | 可选业务语义增强（表/列描述、同义词别名、指标定义）。通过 `PUT /api/v1/datasources/{id}/semantic-overlay` 人工维护并立即触发增量重索引；**当前缓存在 `SemanticRuntime._overlays` 进程内字典，尚未建独立数据库表**。 |
+| Qdrant (`QdrantColumnStore`) | 存储多 Facet 列语义向量，强制四维 Payload Filter 隔离（`tenant_id / project_id / datasource_id / profile_id`），支持按 `profile_id` 删除。 |
+| Elasticsearch (`ESValueStore`) | 仅存储 **L1/L2 低基数安全枚举值**（L3/L4 硬拦截绝不入库）；`value.raw` (`keyword`) 用于精确枚举交集，`value` (`text`) 走默认 `standard` 分词。 |
+| 默认配置 vs 外部集群 | 代码默认 `SEMANTIC_KNOWLEDGE_ENABLED=true`、`SEMANTIC_STORE_BACKEND=memory`、`EMBEDDING_BACKEND=fake`（离线零依赖可跑）。设置 `SEMANTIC_STORE_BACKEND=http` + `EMBEDDING_BACKEND=local`（本地 `bge-m3` ONNX，1024 维）或 `openai_compat` 即可无缝切到真实 Qdrant + ES + 真实 Embedding。 |
+| 审批别名回流 | `api/app/services/semantic/feedback.py` 中的 `extract_approved_aliases()` 与 `SemanticRuntime.record_approved_plan_feedback()` 已实现，但**尚未自动挂载到审批通过回调中**。 |
+
+- **核心文件**：[runtime.py](api/app/services/semantic/runtime.py)、[overlay.py](api/app/services/semantic/overlay.py)、[embedding.py](api/app/services/semantic/embedding.py)、[retriever.py](api/app/services/semantic/retriever.py)、[http_stores.py](api/app/services/semantic/http_stores.py)。
+
+---
+
+### 3.2 Analysis Engine（受控只读智能分析）
+
+- **输入**：自然语言问题 + 已绑定有效 `MetadataProfile` 的 `AnalysisSession` + 独立只读数据库凭据（`readonly_credential_ref`）。
+- **处理链路**：
+  1. `POST /api/v1/analysis/sessions`：校验项目权限、数据源归属及存在非空 `MetadataProfile`，绑定 `session.profile_id`；
+  2. `POST /api/v1/analysis/sessions/{id}/query` 或 `/query/stream`：
+     - 主线程调用 `revalidate_analysis_context()` 重新校验项目权限、数据源归属、绑定 Profile 仍为最新有效版本、授权表非空；
+     - `open_readonly_engine()` 强制要求配置独立只读账号且指纹不得与主写账号相同（fail-closed）；
+     - `run_analysis_query()` 调用 LLM 生成只读 SQL → 进入 `execute_readonly_query()`：
+       - **L1–L4（`sql_guard.py`）**：`sqlglot` AST 解析，拒绝多语句、条件注释、未知语法（`exp.Command`）、DDL/DML/锁/`INTO`/危险函数、逗号多表/子查询/UNION/CTE 遮蔽越权表、空白名单 fail-closed，并在 AST 层注入/收紧 `LIMIT`；
+       - **L5–L6（`executor.py`）**：按 PostgreSQL / MySQL / Doris / SQLite 施加数据库级只读与超时保护（任一失败即 fail-closed）→ `EXPLAIN` 预检 → 显式事务执行查询并在 `finally` 强制 `rollback`；
+       - **动态纠错边界**：安全拦截立即 `blocked` 零重试；数据库权限错误（`permission denied`）立即快速失败零重试；普通 SQL 语法/列错最多允许 LLM 反思纠错 2 轮；
+       - **动态脱敏（`mask_result_rows`）**：沿 `sqlglot` AST 投影血缘将源列 L3/L4 敏感级传递到结果别名与表达式，结合全量结果行兜底识别，并放行业务维度名（如 `region_name`、`product_name`）与日期格式化函数；
+     - `analyzer.py` 确定性计算数值/维度统计、声明式 `ChartSpec`（`kpi` / `bar` / `line` / `pie` / `table`）与摘要文案，全程写入 M11 审计账本。
+- **输出**：持久化 `AnalysisQuery` 记录（含 SQL、SHA-256、安全网关报告、脱敏预览、统计与图表 Spec），流式接口通过线程安全 SSE 实时推送各阶段事件。
+- **核心文件**：[routes/analysis.py](api/app/api/routes/analysis.py)、[analysis/runtime.py](api/app/services/analysis/runtime.py)、[analysis/engine.py](api/app/services/analysis/engine.py)、[analysis/sql_guard.py](api/app/services/analysis/sql_guard.py)、[analysis/executor.py](api/app/services/analysis/executor.py)、[analysis/analyzer.py](api/app/services/analysis/analyzer.py)。
+
+---
+
+### 3.3 ETL Engine（方案生成与受管迁移治理）
+
+**核心原则：明确区分「方案生成阶段」与「受管执行阶段」，生成绝不等于执行。**
+
+1. **方案生成阶段（同步，LangGraph 状态机）**：
+   - 入口：`POST /api/v1/pipelines/generate` / `POST /api/v1/pipelines/{run_id}/resume`（仅 `MAKER` 角色）；
+   - 状态机（[services/orchestrator.py](api/app/services/orchestrator.py)）：
+     `parse_requirement`（ReAct 只读 Schema 工具探查）→ 若有歧义则 LangGraph `interrupt` 到 `ask_clarification` 保存断点等待用户补充 → `match_operators`（受 M4 算子注册表硬约束，未注册算子直接判 `unsupported`）→ `generate_plan`（自动注入 Data Intelligence 四信号候选矩阵与可选 `AnalysisEvidenceContext`）→ `generate_config`（确定性渲染 SeaTunnel HOCON 配置）→ `verify_plan_and_config`（复用 M5 确定性静态门禁 `run_gate`）→ 未通过时进入 `reflect_and_repair`（最多 2 轮局部反思修复）；
+   - 生成成功后自动创建一条草稿态 `PipelineVersion`（绑定生成时的 `source_profile_id` / `target_profile_id`）。
+2. **受管治理与执行阶段（异步，Outbox + Celery + SeaTunnel）**：
+   - 工程师在草稿版本声明质量规则（`PUT /versions/{id}/quality-rules`）→ 冻结不可变版本并计算 SHA-256 指纹（`POST /versions/{id}/freeze`）；
+   - 生成准备单 `Preparation`（`POST /preparations`，确定性计算风险评级与预算）→ 数据与安全两位审批人独立审批（`POST /approvals/{id}/decide`，硬拦截职责分离）；
+   - 操作员提交执行（`POST /commits`，复核双维审批与指纹 → 签发 Ed25519 单次能力令牌 `Capability` → 同事务写入 `ExecutionRun` 与 `OutboxEvent`）；
+   - Celery Beat 分发 Outbox → Celery Worker 消费 `execution.run` → 经 ToolBroker 提交 SeaTunnel 作业、心跳续租、五维预算监督、质量分流与影子表原子换表，支持 `cancel` / `rollback` / `diagnose`。
+
+**四个核心对象的关系：**
+- `EtlPlan`：结构化迁移方案 JSON（表、算子链、受控字段映射、质量规则槽位）。
+- `PipelineRun`：一次自然语言需求生成任务的会话与状态记录（关联 LangGraph `thread_id`）。
+- `PipelineVersion`：从成功的 `PipelineRun` 固化的不可变版本快照（含 `EtlPlan`、HOCON 配置、SHA-256 指纹与两端 Profile 绑定）。
+- `ExecutionRun`：基于已冻结版本 + 已批准 `Preparation` + 单次 `Capability` 触发的一次真实数据面执行记录。
+
+---
+
+### 3.4 Unified Orchestrator（跨引擎统一调度）
+
+**定位**：统一协调 Analysis Engine 与 ETL Engine，**不重复实现两个引擎的内部逻辑，也不绕过任何既有 RBAC、Gate、Approval、Capability 或 ToolBroker 安全边界**。
+
+**四种调度模式（`POST /api/v1/orchestrator/tasks`）：**
+- `analysis`：仅调用 Analysis Engine 执行源端只读分析，产出 `analysis_evidence`，任务收敛为 `succeeded` / `failed`。
+- `migration`：校验 `MAKER` 角色，直接调用 ETL Engine 生成迁移方案，保存 `pipeline_run_id`，任务停在 `awaiting_execution`（等待原有冻结/审批/执行链路）。
+- `hybrid`：先执行源端只读分析 → 产出结构化 `analysis_evidence` → 停在 `awaiting_confirmation` 等待用户确认 → 确认后注入 `AnalysisEvidenceContext` 调 ETL Engine 生成 Plan → 原有受管执行 → 关联真实成功的 `ExecutionRun` 执行全表聚合对账。
+- `auto`：调用确定性词根路由 `classify_etla_intent()` 自动分流到上述三种模式之一。
+
+**`api/app/services/etla_orchestrator.py` 核心函数在业务流程中的位置：**
+
+| 函数名 | 对应 API | 在业务流程中的职责与门禁 |
+| --- | --- | --- |
+| `create_and_dispatch_task()` | `POST /orchestrator/tasks` | 统一入口：解析意图、落库 `EtlaTask` 并写审计，按 `analysis` / `migration` / `hybrid` 分发首阶段任务。 |
+| `create_hybrid_task_from_analysis()` | `POST /orchestrator/tasks/from-analysis` | **前端 Analysis → Studio 统一入口**：严格校验已有 `AnalysisQuery` 的项目/数据源归属、权限及 `status=succeeded`，**不重跑分析**，直接创建 `awaiting_confirmation` 的 Hybrid 任务。 |
+| `_execute_analysis_step()` | 内部委托 | 复用 `analysis/runtime.py` 与 `run_analysis_query()` 执行受控只读分析（走全部 AST、独立只读账号与脱敏防线）。 |
+| `confirm_hybrid_migration()` | `POST /orchestrator/tasks/{id}/confirm-migration` | Hybrid 阶段 2：校验 `MAKER` 角色 + `_require_succeeded_pre_analysis()`（前置分析必须真实成功）→ 组装 `AnalysisEvidenceContext` 委托 `pipelines.generate()` 生成 Plan → 推进至 `awaiting_execution`。 |
+| `reconcile_hybrid_task()` | `POST /orchestrator/tasks/{id}/reconcile` | Hybrid 阶段 3：双重硬门禁（前置分析成功 + `_require_succeeded_execution_run()` 校验关联 `ExecutionRun` 归属本任务 `PipelineVersion` 且状态为 `succeeded`）→ 调用 `_run_full_table_reconciliation()` 对源/目标表执行只读全表聚合查询（`COUNT` / `NULL COUNT` / 数值列 `SUM`），非数值项标记 `unavailable`，不一致项写入 `discrepancies`，严格区分 `task.status=succeeded` 与 `reconciliation_report.consistent`。 |
+
+**核心对象串联关系**：`EtlaTask` 作为跨引擎总控单，通过外键关联 `AnalysisSession` / `AnalysisQuery`（前置证据）→ `PipelineRun`（迁移规划）→ `ExecutionRun`（受管执行），并在 `reconciliation_report` JSON 字段沉淀全表对账结论。
+
+---
+
+## 4. 整体架构图
+
+理解四大核心模块后，下图展示真实代码中的组件依赖、调用路径与数据流向（虚线表示通过配置切换的可选外部基础设施，默认离线运行使用内存同构实现）：
 
 ```mermaid
 flowchart TB
@@ -110,147 +244,90 @@ flowchart TB
 
 ---
 
-## 3. 项目目录结构
+## 5. 项目目录结构
 
-> 注：仓库实际异步任务目录为 `api/app/worker/`（并非 `api/app/tasks/`）。
+为便于初次接触项目时自顶向下定位代码，目录结构分为三层：**仓库总览 → 后端核心结构 → 前端核心结构**。
+
+### 5.1 第一层：仓库整体结构
 
 ```text
 ETLA-Agent/
-├── api/                              # 控制面后端（FastAPI + SQLAlchemy 2.0）
-│   ├── app/
-│   │   ├── main.py                   # FastAPI 应用入口、路由挂载、启动期证据链校验
-│   │   ├── core/                     # 配置 (config.py)、JWT/密码安全、Ed25519 密钥、统一错误码 (errors.py)
-│   │   ├── db/                       # 数据库引擎与 SessionLocal (session.py)、跨方言 JSON/UTC 类型
-│   │   ├── api/
-│   │   │   ├── deps.py               # 认证依赖 CurrentUser、DbSession、项目成员与角色校验
-│   │   │   └── routes/               # HTTP/SSE 路由（analysis / orchestrator / pipelines / datasources / versions / approvals / commits / runs / audit / benchmark）
-│   │   ├── models/                   # SQLAlchemy ORM 模型（共 22 张表）
-│   │   ├── schemas/                  # Pydantic v2 请求与响应契约
-│   │   ├── registry/                 # M4 受管 SeaTunnel 算子能力注册表（防模型幻觉）
-│   │   ├── services/
-│   │   │   ├── analysis/             # Analysis Engine（sql_guard / executor / engine / analyzer / runtime）
-│   │   │   ├── semantic/             # Data Intelligence（models / overlay / embedding / stores / http_stores / retriever / runtime / feedback）
-│   │   │   ├── agent_tools/          # LangGraph 需求理解阶段的只读 Schema 探查工具（ReAct）
-│   │   │   ├── etla_orchestrator.py  # Unified Orchestrator（analysis / migration / hybrid / 全表聚合对账）
-│   │   │   ├── orchestrator.py       # ETL LangGraph 状态机（解析 → 澄清 → 算子匹配 → 方案 → 渲染 → 门禁反思）
-│   │   │   └── ...                   # gate / config_renderer / versioning / approval / commit / execution / outbox / lease / quality / rollback / audit
-│   │   ├── worker/                   # Celery 应用与 Beat 调度 (celery_app.py)、4 条后台任务 (tasks.py)
-│   │   └── scripts/                  # 运维与演示脚本（seed / run_demo_managed_flow / run_benchmark / verify_audit_chain）
-│   ├── alembic/                      # Alembic 数据库迁移脚本（单头 a7c3d5e1f426）
-│   └── tests/                        # pytest 自动化测试套件（647 个离线用例）
-├── web/                              # Vue 3 + TypeScript + Vite 前端控制台
-│   ├── src/
-│   │   ├── api/                      # 带鉴权 REST 客户端与实时 SSE 解析器 (client.ts / index.ts)
-│   │   ├── components/
-│   │   │   ├── layout/               # 侧边栏双引擎主导航与顶栏 (AppLayout.vue)
-│   │   │   ├── analysis/             # 智能分析工作台 (AnalysisWorkspace.vue) 与声明式图表 (ChartRenderer.vue)
-│   │   │   ├── studio/               # 独立迁移与统一 Hybrid 编排/对账面板 (StudioWorkspace.vue / GenerationForm.vue)
-│   │   │   ├── datasources/          # 数据源登记、测试、元数据探查视图
-│   │   │   ├── versions/             # 质量规则声明、门禁冻结与版本 Diff
-│   │   │   ├── approvals/            # 准备单与双维审批操作
-│   │   │   ├── runs/                 # 运行监控、质量报告、故障诊断与受管回滚
-│   │   │   └── audit/                # M11 证据账本查询、链校验与离线报告导出
-│   │   └── views/                    # 路由级页面容器（Dashboard / Analysis / Studio / Governance 等）
-│   └── tests/                        # Vitest 单元测试
-├── deploy/                           # 本地数据面环境（MySQL 8.0 / Apache Doris 2.1.7 / SeaTunnel 配置）
-├── docs/                             # 架构设计、PRD/SPEC、实现状态追踪表与运维手册
-├── .github/workflows/ci.yml          # GitHub Actions 离线 CI（pytest / ruff / alembic / vitest / vite build）
-└── docker-compose.yml                # 控制面与语义基础设施（PostgreSQL / Redis / Vault / Qdrant / Elasticsearch）
+├── api/                  # 后端控制面：FastAPI 接口、业务引擎、ORM 模型、Celery 任务与测试
+├── web/                  # 前端控制台：Vue 3 + TypeScript + Vite
+├── deploy/               # 本地数据面环境：MySQL 8.0 / Apache Doris 2.1.7 / SeaTunnel 配置
+├── docs/                 # 项目文档：架构设计、PRD/SPEC、实现状态追踪与运维手册
+├── .github/              # CI：GitHub Actions 离线自动化测试、Lint 与前端构建
+├── docker-compose.yml    # 基础设施：PostgreSQL / Redis / Vault / Qdrant / Elasticsearch
+└── README.md             # 项目入口与架构学习指南
+```
+
+### 5.2 第二层：后端核心代码结构（`api/app/`）
+
+> 注：异步任务目录在 `api/app/worker/`（并非 `api/app/tasks/`）。当前 `services/` 保持扁平结构以减少 MVP 阶段的重构噪音，下面按业务职责分组标注。
+
+```text
+api/app/
+├── main.py                         # FastAPI 应用入口、路由挂载、启动期审计链校验
+├── api/                            # 【API 接入层】
+│   ├── deps.py                     # JWT 鉴权、DbSession、项目成员与 5 角色校验
+│   └── routes/                     # HTTP/SSE 业务路由
+│       ├── analysis.py             # Analysis 会话、同步问数与线程安全 SSE 流式问数
+│       ├── orchestrator.py         # Unified Orchestrator 统一任务与 Hybrid 阶段推进
+│       ├── pipelines.py            # ETL 方案生成与澄清断点续跑
+│       ├── datasources.py          # 数据源登记、只读凭据配置、元数据探查与语义覆盖
+│       ├── versions.py             # 质量规则声明、静态门禁冻结与版本 Diff
+│       ├── approvals.py            # 准备单生成与数据/安全双维独立审批
+│       ├── commits.py              # 操作员执行授权（签发能力令牌 + 写 Outbox）
+│       ├── runs.py                 # 执行监控、取消、受管回滚与 AI 诊断
+│       ├── audit.py                # M11 审计账本检索、链校验与离线报告导出
+│       ├── auth.py / projects.py   # 用户登录与项目成员管理
+│       └── benchmark.py / health.py
+├── services/                       # 【核心业务层】
+│   ├── analysis/                   # Analysis Engine（sql_guard / executor / engine / analyzer / runtime）
+│   ├── semantic/                   # Data Intelligence（overlay / embedding / stores / http_stores / retriever / runtime / feedback）
+│   ├── agent_tools/                # LangGraph 需求理解阶段的只读 Schema 探查工具（ReAct）
+│   ├── etla_orchestrator.py        # Unified Orchestrator（跨引擎协调与全表聚合对账）
+│   ├── orchestrator.py             # ETL LangGraph 状态机（解析 → 澄清 → 算子匹配 → 渲染 → 反思修复）
+│   ├── gate.py / config_renderer.py / field_mapping.py   # 静态门禁、SeaTunnel HOCON 渲染、字段映射
+│   ├── versioning.py / approval.py / commit.py           # 不可变版本冻结、双维审批、提交授权
+│   ├── capability.py / pdp.py / tool_broker.py           # Ed25519 单次能力令牌、策略裁决与工具代理
+│   ├── execution.py / seatunnel.py / budget.py / quality.py / rollback.py  # 执行引擎、预算监督、质量分流与回滚
+│   ├── outbox.py / lease.py / maintenance.py             # 事务性 Outbox、Worker 租约心跳与故障回收
+│   ├── datasource.py / credentials.py / sensitivity.py / redaction.py      # 元数据探查、凭据脱敏与 L1-L4 分级
+│   └── audit.py / audit_verifier.py / audit_report.py / diagnosis.py       # 哈希链审计与故障诊断
+├── models/                         # SQLAlchemy 2.0 ORM 模型（共 22 张表）
+├── schemas/                        # Pydantic v2 API 请求与响应契约
+├── registry/                       # M4 受控 SeaTunnel 算子能力注册表（防 LLM 幻觉）
+├── worker/                         # 【异步执行层】
+│   ├── celery_app.py               # Celery 应用实例与 Beat 周期调度表
+│   └── tasks.py                    # 4 条后台任务（outbox.dispatch / execution.run / maintenance.sweep / audit.verify）
+├── core/                           # 全局配置 (config.py)、JWT/Ed25519 安全、统一错误码 (errors.py)
+├── db/                             # 数据库引擎与 SessionLocal (session.py)
+└── scripts/                        # 演示种子数据、受管链路演练与审计链校验脚本
+```
+
+### 5.3 第三层：前端核心代码结构（`web/src/`）
+
+```text
+web/src/
+├── main.ts / App.vue / router.ts   # 应用入口与路由定义
+├── api/                            # 鉴权 REST 客户端与 SSE 逐帧流式解析器 (client.ts / index.ts)
+├── composables/                    # 跨页面状态复用（项目上下文、鉴权状态等）
+├── views/                          # 路由级页面容器（Dashboard / Analysis / Studio / Runs / Approvals / Versions / Datasources / Audit / Governance / Login）
+└── components/                     # 按业务域组织的 UI 组件
+    ├── layout/                     # 双引擎侧边栏主导航与顶栏 (AppLayout.vue)
+    ├── analysis/                   # 智能分析工作台 (AnalysisWorkspace.vue) 与声明式图表 (ChartRenderer.vue)
+    ├── studio/                     # 独立迁移规划 + Unified Orchestrator Hybrid 编排与对账面板 (StudioWorkspace.vue)
+    ├── datasources/                # 数据源登记、只读账号配置、连通性测试与探查视图
+    ├── versions/                   # 质量规则配置、版本冻结与 Diff
+    ├── approvals/                  # 准备单与双维审批流
+    ├── runs/                       # 执行监控、质量报告、AI 诊断与受管回滚
+    └── audit/ / governance/ / dashboard/ / shared/
 ```
 
 ---
 
-## 4. 核心业务模块
-
-### 4.1 Data Intelligence（共享元数据与语义检索）
-
-- **输入**：`MetadataProfile`（数据库探查快照）+ 可选 `SemanticOverlay`（人工业务词典）+ 租户/项目四维作用域（`MetadataScope`）。
-- **处理链路**：
-  `MetadataProfile` → `merge_profile_with_overlay()`（合并物理列与业务别名/描述，仅提取 L1/L2 低基数样本并二次 PII 复核）→ `UnifiedColumnDoc` → `EmbeddingClient.embed_texts()`（多 Facet 向量化：列名/描述/别名）→ 写入 `ColumnSemanticStore` 与 `ValueCatalogStore` → `MappingCandidateRetriever.retrieve()`（四路信号：确定性同名预匹配 + 词法相似度 + 向量语义召回 + L1/L2 值域重合度，并叠加类型兼容性推荐受控转换）。
-- **输出**：`MappingCandidateMatrix`，通过 `.to_prompt_text()` 注入 ETL `generate_plan` 的 LLM Prompt，**仅作为候选证据**，最终字段映射仍须经 LLM 裁决与确定性 Gate 校验。
-
-**关键区分与真实配置状态：**
-
-| 概念 / 组件 | 职责与当前代码真实状态 |
-| --- | --- |
-| `MetadataProfile` | 数据库实时只读探查落库的**唯一物理真值**（表名、列名、类型、L1–L4 敏感分级、脱敏样本）。 |
-| `SemanticOverlay` | 可选业务语义增强（表/列描述、同义词别名、指标定义）。通过 `PUT /api/v1/datasources/{id}/semantic-overlay` 人工维护并立即触发增量重索引；**当前缓存在 `SemanticRuntime._overlays` 进程内字典，尚未建独立数据库表**。 |
-| Qdrant (`QdrantColumnStore`) | 存储多 Facet 列语义向量，强制四维 Payload Filter 隔离（`tenant_id / project_id / datasource_id / profile_id`），支持按 `profile_id` 删除。 |
-| Elasticsearch (`ESValueStore`) | 仅存储 **L1/L2 低基数安全枚举值**（L3/L4 硬拦截绝不入库）；`value.raw` (`keyword`) 用于精确枚举交集，`value` (`text`) 走默认 `standard` 分词。 |
-| 默认配置 vs 外部集群 | 代码默认 `SEMANTIC_KNOWLEDGE_ENABLED=true`、`SEMANTIC_STORE_BACKEND=memory`、`EMBEDDING_BACKEND=fake`（离线零依赖可跑）。设置 `SEMANTIC_STORE_BACKEND=http` + `EMBEDDING_BACKEND=local`（本地 `bge-m3` ONNX，1024 维）或 `openai_compat` 即可无缝切到真实 Qdrant + ES + 真实 Embedding。 |
-| 审批别名回流 | `api/app/services/semantic/feedback.py` 中的 `extract_approved_aliases()` 与 `SemanticRuntime.record_approved_plan_feedback()` 已实现，但**尚未自动挂载到审批通过回调中**。 |
-
-- **核心文件**：[runtime.py](api/app/services/semantic/runtime.py)、[overlay.py](api/app/services/semantic/overlay.py)、[embedding.py](api/app/services/semantic/embedding.py)、[retriever.py](api/app/services/semantic/retriever.py)、[http_stores.py](api/app/services/semantic/http_stores.py)。
-
----
-
-### 4.2 Analysis Engine（受控只读智能分析）
-
-- **输入**：自然语言问题 + 已绑定有效 `MetadataProfile` 的 `AnalysisSession` + 独立只读数据库凭据（`readonly_credential_ref`）。
-- **处理链路**：
-  1. `POST /api/v1/analysis/sessions`：校验项目权限、数据源归属及存在非空 `MetadataProfile`，绑定 `session.profile_id`；
-  2. `POST /api/v1/analysis/sessions/{id}/query` 或 `/query/stream`：
-     - 主线程调用 `revalidate_analysis_context()` 重新校验项目权限、数据源归属、绑定 Profile 仍为最新有效版本、授权表非空；
-     - `open_readonly_engine()` 强制要求配置独立只读账号且指纹不得与主写账号相同（fail-closed）；
-     - `run_analysis_query()` 调用 LLM 生成只读 SQL → 进入 `execute_readonly_query()`：
-       - **L1–L4（`sql_guard.py`）**：`sqlglot` AST 解析，拒绝多语句、条件注释、未知语法（`exp.Command`）、DDL/DML/锁/`INTO`/危险函数、逗号多表/子查询/UNION/CTE 遮蔽越权表、空白名单 fail-closed，并在 AST 层注入/收紧 `LIMIT`；
-       - **L5–L6（`executor.py`）**：按 PostgreSQL / MySQL / Doris / SQLite 施加数据库级只读与超时保护（任一失败即 fail-closed）→ `EXPLAIN` 预检 → 显式事务执行查询并在 `finally` 强制 `rollback`；
-       - **动态纠错边界**：安全拦截立即 `blocked` 零重试；数据库权限错误（`permission denied`）立即快速失败零重试；普通 SQL 语法/列错最多允许 LLM 反思纠错 2 轮；
-       - **动态脱敏（`mask_result_rows`）**：沿 `sqlglot` AST 投影血缘将源列 L3/L4 敏感级传递到结果别名与表达式，结合全量结果行兜底识别，并放行业务维度名（如 `region_name`、`product_name`）与日期格式化函数；
-     - `analyzer.py` 确定性计算数值/维度统计、声明式 `ChartSpec`（`kpi` / `bar` / `line` / `pie` / `table`）与摘要文案，全程写入 M11 审计账本。
-- **输出**：持久化 `AnalysisQuery` 记录（含 SQL、SHA-256、安全网关报告、脱敏预览、统计与图表 Spec），流式接口通过线程安全 SSE 实时推送各阶段事件。
-- **核心文件**：[routes/analysis.py](api/app/api/routes/analysis.py)、[analysis/runtime.py](api/app/services/analysis/runtime.py)、[analysis/engine.py](api/app/services/analysis/engine.py)、[analysis/sql_guard.py](api/app/services/analysis/sql_guard.py)、[analysis/executor.py](api/app/services/analysis/executor.py)、[analysis/analyzer.py](api/app/services/analysis/analyzer.py)。
-
----
-
-### 4.3 ETL Engine（方案生成与受管迁移治理）
-
-**核心原则：明确区分「方案生成阶段」与「受管执行阶段」，生成绝不等于执行。**
-
-1. **方案生成阶段（同步，LangGraph 状态机）**：
-   - 入口：`POST /api/v1/pipelines/generate` / `POST /api/v1/pipelines/{run_id}/resume`（仅 `MAKER` 角色）；
-   - 状态机（[services/orchestrator.py](api/app/services/orchestrator.py)）：
-     `parse_requirement`（ReAct 只读 Schema 工具探查）→ 若有歧义则 LangGraph `interrupt` 到 `ask_clarification` 保存断点等待用户补充 → `match_operators`（受 M4 算子注册表硬约束，未注册算子直接判 `unsupported`）→ `generate_plan`（自动注入 Data Intelligence 四信号候选矩阵与可选 `AnalysisEvidenceContext`）→ `generate_config`（确定性渲染 SeaTunnel HOCON 配置）→ `verify_plan_and_config`（复用 M5 确定性静态门禁 `run_gate`）→ 未通过时进入 `reflect_and_repair`（最多 2 轮局部反思修复）；
-   - 生成成功后自动创建一条草稿态 `PipelineVersion`（绑定生成时的 `source_profile_id` / `target_profile_id`）。
-2. **受管治理与执行阶段（异步，Outbox + Celery + SeaTunnel）**：
-   - 工程师在草稿版本声明质量规则（`PUT /versions/{id}/quality-rules`）→ 冻结不可变版本并计算 SHA-256 指纹（`POST /versions/{id}/freeze`）；
-   - 生成准备单 `Preparation`（`POST /preparations`，确定性计算风险评级与预算）→ 数据与安全两位审批人独立审批（`POST /approvals/{id}/decide`，硬拦截职责分离）；
-   - 操作员提交执行（`POST /commits`，复核双维审批与指纹 → 签发 Ed25519 单次能力令牌 `Capability` → 同事务写入 `ExecutionRun` 与 `OutboxEvent`）；
-   - Celery Beat 分发 Outbox → Celery Worker 消费 `execution.run` → 经 ToolBroker 提交 SeaTunnel 作业、心跳续租、五维预算监督、质量分流与影子表原子换表，支持 `cancel` / `rollback` / `diagnose`。
-
-**四个核心对象的关系：**
-- `EtlPlan`：结构化迁移方案 JSON（表、算子链、受控字段映射、质量规则槽位）。
-- `PipelineRun`：一次自然语言需求生成任务的会话与状态记录（关联 LangGraph `thread_id`）。
-- `PipelineVersion`：从成功的 `PipelineRun` 固化的不可变版本快照（含 `EtlPlan`、HOCON 配置、SHA-256 指纹与两端 Profile 绑定）。
-- `ExecutionRun`：基于已冻结版本 + 已批准 `Preparation` + 单次 `Capability` 触发的一次真实数据面执行记录。
-
----
-
-### 4.4 Unified Orchestrator（跨引擎统一调度）
-
-**定位**：统一协调 Analysis Engine 与 ETL Engine，**不重复实现两个引擎的内部逻辑，也不绕过任何既有 RBAC、Gate、Approval、Capability 或 ToolBroker 安全边界**。
-
-**四种调度模式（`POST /api/v1/orchestrator/tasks`）：**
-- `analysis`：仅调用 Analysis Engine 执行源端只读分析，产出 `analysis_evidence`，任务收敛为 `succeeded` / `failed`。
-- `migration`：校验 `MAKER` 角色，直接调用 ETL Engine 生成迁移方案，保存 `pipeline_run_id`，任务停在 `awaiting_execution`（等待原有冻结/审批/执行链路）。
-- `hybrid`：先执行源端只读分析 → 产出结构化 `analysis_evidence` → 停在 `awaiting_confirmation` 等待用户确认 → 确认后注入 `AnalysisEvidenceContext` 调 ETL Engine 生成 Plan → 原有受管执行 → 关联真实成功的 `ExecutionRun` 执行全表聚合对账。
-- `auto`：调用确定性词根路由 `classify_etla_intent()` 自动分流到上述三种模式之一。
-
-**`api/app/services/etla_orchestrator.py` 核心函数在业务流程中的位置：**
-
-| 函数名 | 对应 API | 在业务流程中的职责与门禁 |
-| --- | --- | --- |
-| `create_and_dispatch_task()` | `POST /orchestrator/tasks` | 统一入口：解析意图、落库 `EtlaTask` 并写审计，按 `analysis` / `migration` / `hybrid` 分发首阶段任务。 |
-| `create_hybrid_task_from_analysis()` | `POST /orchestrator/tasks/from-analysis` | **前端 Analysis → Studio 统一入口**：严格校验已有 `AnalysisQuery` 的项目/数据源归属、权限及 `status=succeeded`，**不重跑分析**，直接创建 `awaiting_confirmation` 的 Hybrid 任务。 |
-| `_execute_analysis_step()` | 内部委托 | 复用 `analysis/runtime.py` 与 `run_analysis_query()` 执行受控只读分析（走全部 AST、独立只读账号与脱敏防线）。 |
-| `confirm_hybrid_migration()` | `POST /orchestrator/tasks/{id}/confirm-migration` | Hybrid 阶段 2：校验 `MAKER` 角色 + `_require_succeeded_pre_analysis()`（前置分析必须真实成功）→ 组装 `AnalysisEvidenceContext` 委托 `pipelines.generate()` 生成 Plan → 推进至 `awaiting_execution`。 |
-| `reconcile_hybrid_task()` | `POST /orchestrator/tasks/{id}/reconcile` | Hybrid 阶段 3：双重硬门禁（前置分析成功 + `_require_succeeded_execution_run()` 校验关联 `ExecutionRun` 归属本任务 `PipelineVersion` 且状态为 `succeeded`）→ 调用 `_run_full_table_reconciliation()` 对源/目标表执行只读全表聚合查询（`COUNT` / `NULL COUNT` / 数值列 `SUM`），非数值项标记 `unavailable`，不一致项写入 `discrepancies`，严格区分 `task.status=succeeded` 与 `reconciliation_report.consistent`。 |
-
-**核心对象串联关系**：`EtlaTask` 作为跨引擎总控单，通过外键关联 `AnalysisSession` / `AnalysisQuery`（前置证据）→ `PipelineRun`（迁移规划）→ `ExecutionRun`（受管执行），并在 `reconciliation_report` JSON 字段沉淀全表对账结论。
-
----
-
-## 5. 完整业务流程
+## 6. 完整业务流程
 
 ### 流程 A：Analysis 独立分析（请求内执行 + 线程安全 SSE）
 
@@ -320,7 +397,7 @@ flowchart TD
 
 ---
 
-## 6. 异步任务架构与同步/异步执行边界
+## 7. 异步任务架构与同步/异步执行边界
 
 项目同时存在三类执行模型，**严禁将它们混为一谈**：
 
@@ -340,7 +417,7 @@ flowchart TD
 
 ---
 
-## 7. 核心数据模型与表关系
+## 8. 核心数据模型与表关系
 
 数据库共 22 张表，按角色可分为三类：
 - **业务主记录**：`projects`、`datasources`、`metadata_profiles`、`analysis_sessions`、`pipeline_versions`、`etla_tasks`
@@ -378,7 +455,7 @@ erDiagram
 
 ---
 
-## 8. API 接口索引（均统一挂载在 `/api/v1`）
+## 9. API 接口索引（均统一挂载在 `/api/v1`）
 
 ### 认证与项目（`auth.py` / `projects.py`）
 | Method | 路径 | 用途 |
@@ -437,7 +514,7 @@ erDiagram
 
 ---
 
-## 9. 核心代码阅读路线（推荐学习顺序）
+## 10. 核心代码阅读路线（推荐学习顺序）
 
 建议第一次阅读项目的开发者严格按以下 9 步由浅入深阅读：
 
@@ -462,7 +539,7 @@ erDiagram
 
 ---
 
-## 10. 快速启动与测试
+## 11. 快速启动与测试
 
 ### 启动基础设施与后端
 ```bash
@@ -500,7 +577,7 @@ cd web && npm run test && npm run build
 
 ---
 
-## 11. 当前实现边界与待完善事项
+## 12. 当前实现边界与待完善事项
 
 ### 已实现并验证
 - **离线全量测试**：647 个后端 pytest 用例 + Ruff 静态检查 + Alembic 单头检查 + 31 个前端 Vitest 用例 + `vue-tsc` + `vite build` 全部通过，并已接入 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。
