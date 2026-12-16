@@ -10,6 +10,7 @@
 from app.services.semantic.embedding import (
     EmbeddingClient,
     FakeEmbeddingClient,
+    LocalEmbeddingClient,
     OpenAICompatibleEmbeddingClient,
     build_embedding_client,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "InMemoryColumnSemanticStore",
     "InMemoryValueCatalogStore",
     "IndexProfileSummary",
+    "LocalEmbeddingClient",
     "MappingCandidate",
     "MappingCandidateMatrix",
     "MappingCandidateRetriever",

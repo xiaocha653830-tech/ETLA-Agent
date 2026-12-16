@@ -133,10 +133,12 @@ class Settings(BaseSettings):
     qdrant_collection: str = "etl_columns_v1"
     es_url: str = "http://127.0.0.1:9200"
     es_value_index: str = "etl_value_catalog_v1"
-    embedding_backend: Literal["fake", "openai_compat"] = "fake"
+    embedding_backend: Literal["fake", "openai_compat", "local"] = "fake"
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_model: str = "bge-m3"
+    embedding_model_path: str = ""
+    embedding_max_length: int = 512
     embedding_dim: int = 1024
     semantic_timeout_seconds: float = 2.0
     analysis_max_rows: int = 500

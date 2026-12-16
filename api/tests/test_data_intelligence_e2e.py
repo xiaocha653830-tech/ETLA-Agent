@@ -23,6 +23,7 @@ from app.models.datasource import MetadataProfile
 from app.services.datasource import ColumnProfile, ProfileResult, TableProfile
 from app.services.llm import FakeLLMClient
 from app.services.semantic import (
+    LocalEmbeddingClient,
     MetadataScope,
     OpenAICompatibleEmbeddingClient,
     get_semantic_runtime,
@@ -361,3 +362,11 @@ def test_generate_pipeline_api_automatically_runs_semantic_retrieval_with_value_
     assert "语义与多信号字段映射候选参考" in user_prompt
     assert "region_code" in user_prompt
     assert "枚举值域重合100%" in user_prompt
+
+
+def test_local_embedding_client_validates_model_path(tmp_path):
+    with pytest.raises(ValueError, match="embedding_model_path 不能为空"):
+        LocalEmbeddingClient(model_path="")
+
+    with pytest.raises(ValueError, match="目录不存在"):
+        LocalEmbeddingClient(model_path=str(tmp_path / "non-existent-bge-m3"))
