@@ -59,7 +59,7 @@ class Settings(BaseSettings):
     # fake：确定性替身，开发 / 单元测试默认
     # deepseek：真实调用，演示 / 生产环境使用
     llm_backend: Literal["fake", "deepseek"] = "fake"
-    llm_timeout_seconds: int = 60
+    llm_timeout_seconds: int = 180
 
     # ---- 审批与执行预算（M6 / M10，FR-22 / FR-35）----
     # 审批时限：准备单生成即开始计时，超时后审批不再有效（SPEC §5「expires_at 非空」）

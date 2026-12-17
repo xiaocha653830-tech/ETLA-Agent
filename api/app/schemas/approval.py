@@ -56,6 +56,7 @@ class PreparationOut(BaseModel):
     created_at: datetime
     approvals: list[ApprovalOut]
     missing_dimensions: list[str]
+    hybrid_task_id: uuid.UUID | None = None
 
 
 class ApprovalDecisionRequest(BaseModel):

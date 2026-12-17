@@ -62,6 +62,7 @@ class MaintenanceReport:
     abandoned_runs: tuple[uuid.UUID, ...] = ()
     # 扫描期间被 Worker 抢先推进的运行：不是错误，是正常的并发让位
     superseded: tuple[uuid.UUID, ...] = ()
+    recovered_hybrid_tasks: tuple[uuid.UUID, ...] = ()
     details: dict[str, list[str]] = field(default_factory=dict)
 
     @property
@@ -71,6 +72,7 @@ class MaintenanceReport:
             + len(self.cancelled_runs)
             + len(self.requeued_runs)
             + len(self.abandoned_runs)
+            + len(self.recovered_hybrid_tasks)
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -80,6 +82,7 @@ class MaintenanceReport:
             "requeued_runs": [str(item) for item in self.requeued_runs],
             "abandoned_runs": [str(item) for item in self.abandoned_runs],
             "superseded": [str(item) for item in self.superseded],
+            "recovered_hybrid_tasks": [str(item) for item in self.recovered_hybrid_tasks],
             "touched": self.touched,
         }
 
@@ -378,12 +381,17 @@ def sweep(db: Session, *, now: datetime | None = None) -> MaintenanceReport:
     requeued, abandoned_by_lease, superseded = reclaim_expired_leases(db, now=moment)
     stalled = reclaim_stalled_runs(db, now=moment)
 
+    from app.services.etla_orchestrator import recover_hybrid_tasks
+
+    recovered_hybrid = recover_hybrid_tasks(db)
+
     report = MaintenanceReport(
         expired_preparations=tuple(expired),
         cancelled_runs=tuple(cancelled),
         requeued_runs=tuple(requeued),
         abandoned_runs=tuple(abandoned_by_lease) + tuple(stalled),
         superseded=tuple(superseded),
+        recovered_hybrid_tasks=tuple(recovered_hybrid),
     )
     if report.touched or report.superseded:
         logger.info("维护扫描完成 %s", report.as_dict())

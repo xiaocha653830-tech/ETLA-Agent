@@ -24,9 +24,12 @@ class EtlaTaskStatus(enum.StrEnum):
     ANALYZING_SOURCE = "analyzing_source"
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     PLANNING_MIGRATION = "planning_migration"
+    AWAITING_APPROVAL = "awaiting_approval"
     AWAITING_EXECUTION = "awaiting_execution"
+    EXECUTING_MIGRATION = "executing_migration"
     RECONCILING_TARGET = "reconciling_target"
     SUCCEEDED = "succeeded"
+    REJECTED = "rejected"
     FAILED = "failed"
 
 
@@ -36,6 +39,8 @@ class EtlaTask(Base, TimestampMixin):
     __tablename__ = "etla_tasks"
     __table_args__ = (
         Index("ix_etla_tasks_project_created", "project_id", "created_at"),
+        Index("ix_etla_tasks_preparation", "preparation_id"),
+        Index("ix_etla_tasks_execution_run", "execution_run_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -101,6 +106,16 @@ class EtlaTask(Base, TimestampMixin):
     pipeline_run_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("pipeline_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    pipeline_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("pipeline_versions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    preparation_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("preparations.id", ondelete="SET NULL"),
         nullable=True,
     )
     execution_run_id: Mapped[uuid.UUID | None] = mapped_column(

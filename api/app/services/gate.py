@@ -32,6 +32,10 @@ from app.services.field_mapping import (
     check_mapping_type_compatibility,
     validate_field_mappings,
 )
+from app.services.query_schema import (
+    extract_jdbc_query_schema,
+    extract_jdbc_source_query,
+)
 
 
 class CheckStatus(enum.StrEnum):
@@ -324,8 +328,30 @@ def check_schema_alignment(
 
     source_columns = source.column_map(source_table)
     source_fields = list(source_columns.keys())
-    if not source_fields:
-        problems.append(f"源表 {source_table or '(未指定)'} 不在探查结果中")
+    source_label = source_table or "(未指定)"
+
+    # 若源算子为 Jdbc 且包含多表 JOIN / 聚合 query，使用 sqlglot AST 推导虚拟源 Schema，
+    # 允许目标表字段来源于多张已探查源表或受控聚合别名，同时严格拦截任何幻觉表/列。
+    jdbc_query = extract_jdbc_source_query(plan)
+    needs_query_schema = bool(
+        jdbc_query
+        and (
+            not source_fields
+            or any(m.source_field not in source_columns for m in normalized_mappings)
+        )
+    )
+    if needs_query_schema and jdbc_query is not None:
+        q_schema = extract_jdbc_query_schema(jdbc_query, source)
+        if q_schema.is_multi_table_or_aggregate:
+            if q_schema.errors:
+                problems.extend(q_schema.errors)
+            elif q_schema.columns:
+                source_columns = q_schema.columns
+                source_fields = list(source_columns.keys())
+                source_label = f"源查询({', '.join(q_schema.referenced_tables)})"
+
+    if not source_fields and not problems:
+        problems.append(f"源表 {source_label} 不在探查结果中")
 
     target_columns = target.column_map(target_table)
     target_fields = list(target_columns.keys())
@@ -340,7 +366,7 @@ def check_schema_alignment(
         target_exists = bool(target_fields) and target_field in target_columns
 
         if source_fields and not source_exists:
-            problems.append(f"源字段 {source_field} 不存在于表 {source_table}")
+            problems.append(f"源字段 {source_field} 不存在于 {source_label}")
         if target_fields and not target_exists:
             problems.append(f"目标字段 {target_field} 不存在于表 {target_table}")
 

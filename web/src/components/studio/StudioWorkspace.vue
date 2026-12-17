@@ -66,25 +66,54 @@ const suggestedRequirement = computed(() => {
 
 const isHybridConfirmStep = computed(() => {
   const t = activeTask.data.value
-  return Boolean(t && t.resolved_intent === 'hybrid' && (t.status === 'awaiting_confirmation' || t.status === 'failed'))
+  return Boolean(
+    t &&
+      t.resolved_intent === 'hybrid' &&
+      (t.status === 'awaiting_confirmation' ||
+        (t.status === 'rejected' && !t.preparation_id) ||
+        (t.status === 'failed' && !t.pipeline_run_id)),
+  )
+})
+
+const isHybridLocked = computed(() => {
+  const t = activeTask.data.value
+  return Boolean(
+    t &&
+      t.resolved_intent === 'hybrid' &&
+      ['planning_migration', 'awaiting_approval', 'executing_migration', 'reconciling_target', 'succeeded'].includes(
+        t.status,
+      ),
+  )
 })
 
 const hybridStepIndex = computed(() => {
   const s = activeTask.data.value?.status
   if (!s) return 0
-  if (s === 'succeeded') return 3
-  if (s === 'awaiting_execution' || s === 'reconciling_target') return 2
+  if (s === 'succeeded') return 4
+  if (s === 'reconciling_target') return 3
+  if (s === 'executing_migration' || s === 'awaiting_execution') return 3
+  if (s === 'awaiting_approval' || s === 'planning_migration') return 2
   return 1
 })
+
+function openHybridTask(task: { id: string; pipeline_run_id: string | null }) {
+  void router.push({
+    path: task.pipeline_run_id ? `/studio/${task.pipeline_run_id}` : '/studio',
+    query: { task_id: task.id },
+  })
+}
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   created: '已创建',
   analyzing_source: '源端分析中',
   awaiting_confirmation: '待用户确认迁移需求',
-  planning_migration: '迁移方案生成中',
-  awaiting_execution: '待冻结/审批/受管执行与对账',
-  reconciling_target: '全表聚合对账中',
-  succeeded: '流程已完成',
+  planning_migration: '迁移方案生成与门禁冻结中',
+  awaiting_approval: '已冻结并创建准备单，等待双维人工审批',
+  awaiting_execution: '待执行与对账',
+  executing_migration: '双维审批通过，已自动 Commit 并执行迁移中',
+  reconciling_target: '执行成功，全表聚合对账中',
+  succeeded: 'Hybrid 全流程已完成',
+  rejected: '门禁或人工审批已拒绝',
   failed: '失败',
 }
 
@@ -93,11 +122,30 @@ watch(() => result.data.value, value => {
   clearTimeout(poll)
   if (value?.status === 'running') poll = setTimeout(() => void result.reload(), 5000)
 })
-onScopeDispose(() => clearTimeout(poll))
+let taskPoll: ReturnType<typeof setTimeout> | undefined
+watch(
+  () => activeTask.data.value,
+  task => {
+    clearTimeout(taskPoll)
+    if (
+      task &&
+      ['planning_migration', 'awaiting_approval', 'executing_migration', 'reconciling_target'].includes(
+        task.status,
+      )
+    ) {
+      taskPoll = setTimeout(() => void activeTask.reload(), 4000)
+    }
+  },
+  { immediate: true },
+)
+onScopeDispose(() => {
+  clearTimeout(poll)
+  clearTimeout(taskPoll)
+})
 
 function generate(body: { requirement: string; source_datasource_id: string; target_datasource_id: string }) {
   const task = activeTask.data.value
-  if (task && task.resolved_intent === 'hybrid' && (task.status === 'awaiting_confirmation' || task.status === 'failed')) {
+  if (isHybridConfirmStep.value && task) {
     return action.run(
       () => api.confirmHybridMigration(task.id, {
         requirement: body.requirement,
@@ -109,7 +157,7 @@ function generate(body: { requirement: string; source_datasource_id: string; tar
           await router.push({ path: `/studio/${updated.pipeline_run_id}`, query: { task_id: updated.id } })
         }
       },
-      '已确认 Hybrid 迁移需求并生成受管方案，请继续完成版本冻结、双维审批与执行。',
+      '已确认迁移需求：系统已自动完成方案生成、门禁冻结与准备单创建，请前往审批工作台完成双维人工审批。',
     )
   }
   return action.run(
@@ -120,18 +168,35 @@ function generate(body: { requirement: string; source_datasource_id: string; tar
 
 function reconcile() {
   const task = activeTask.data.value
-  if (!task || !selectedExecRunId.value) return
+  if (!task) return
+  const runId = task.execution_run_id || selectedExecRunId.value
+  if (!runId) return
   return action.run(
-    () => api.reconcileHybridTask(task.id, { execution_run_id: selectedExecRunId.value }),
+    () => api.reconcileHybridTask(task.id, { execution_run_id: runId }),
     async () => { await Promise.all([activeTask.reload(), tasks.reload()]) },
     '全表聚合对账流程已完成，请查看下方对账指标与一致性结论。',
   )
 }
 
-function resume(answers: Record<string, string>) {
-  return action.run(() => api.resume(id.value, answers), async () => {
-    await Promise.all([result.reload(), history.reload()])
-  })
+function retryTask() {
+  const task = activeTask.data.value
+  if (!task) return
+  return action.run(
+    () => api.retryOrchestratorTask(task.id),
+    async () => { await Promise.all([activeTask.reload(), tasks.reload()]) },
+    '已触发 Hybrid 任务失败恢复。',
+  )
+}
+
+async function resume(answers: Record<string, string>) {
+  try {
+    await action.run(() => api.resume(id.value, answers), async () => {
+      await Promise.all([result.reload(), history.reload(), activeTask.reload(), tasks.reload()])
+    })
+  } finally {
+    // 即使 resume 超时或失败，也要立即刷新 result 与 activeTask，避免界面停留在过期的补充问题表单
+    await Promise.all([result.reload(), history.reload(), activeTask.reload(), tasks.reload()])
+  }
 }
 
 function selectRun(event: Event) {
@@ -184,20 +249,57 @@ function selectTask(event: Event) {
       </label>
     </div>
 
+    <section v-if="!activeTask.data.value && hybridTasks.length" class="panel stack-sm">
+      <div class="panel-title">
+        <strong>最近 Hybrid 跨引擎编排任务</strong>
+        <span class="small muted">点击任务直接查看 4 步进度、审批入口与全表对账报告</span>
+      </div>
+      <div class="hybrid-list">
+        <article v-for="t in hybridTasks.slice(0, 5)" :key="t.id" class="hybrid-card">
+          <div class="hybrid-card-main">
+            <div class="inline">
+              <span class="mono small">{{ shortId(t.id) }}</span>
+              <StatusBadge :status="t.status" />
+              <span
+                v-if="t.reconciliation_report"
+                class="badge"
+                :class="t.reconciliation_report.consistent ? 'ok' : 'warn'"
+              >
+                {{ t.reconciliation_report.consistent ? '对账一致' : '存在差异' }}
+              </span>
+            </div>
+            <p class="small">{{ t.user_prompt.slice(0, 72) }}{{ t.user_prompt.length > 72 ? '…' : '' }}</p>
+            <p class="small muted">{{ TASK_STATUS_LABEL[t.status] || t.status }}</p>
+          </div>
+          <button type="button" class="btn btn-primary btn-small" @click="openHybridTask(t)">
+            {{ t.status === 'succeeded' ? '查看对账报告' : '打开编排进度' }}
+          </button>
+        </article>
+      </div>
+    </section>
+
     <section v-if="activeTask.data.value" class="panel stack-sm hybrid-panel">
       <div class="panel-title">
         <strong>Hybrid 跨引擎任务 {{ shortId(activeTask.data.value.id) }}</strong>
         <StatusBadge :status="activeTask.data.value.status" />
       </div>
       <ol class="hybrid-steps">
-        <li :class="{ done: hybridStepIndex >= 1 }"><span class="mono">01</span> 分析证据已就绪</li>
-        <li :class="{ done: hybridStepIndex >= 2, current: hybridStepIndex === 1 }"><span class="mono">02</span> 确认迁移规划</li>
-        <li :class="{ done: hybridStepIndex >= 3, current: hybridStepIndex === 2 }"><span class="mono">03</span> 受管执行与全表对账</li>
+        <li :class="{ done: hybridStepIndex >= 1 }"><span class="mono">{{ hybridStepIndex >= 1 ? '✓' : '01' }}</span> 分析证据已就绪</li>
+        <li :class="{ done: hybridStepIndex >= 3 || activeTask.data.value.status === 'succeeded', current: activeTask.data.value.status === 'awaiting_approval' || activeTask.data.value.status === 'planning_migration', err: activeTask.data.value.status === 'rejected' }">
+          <span class="mono">{{ hybridStepIndex >= 3 ? '✓' : '02' }}</span> 自动冻结与双维审批
+        </li>
+        <li :class="{ done: activeTask.data.value.status === 'succeeded' || activeTask.data.value.status === 'reconciling_target', current: activeTask.data.value.status === 'executing_migration', err: activeTask.data.value.status === 'failed' && !!activeTask.data.value.execution_run_id }">
+          <span class="mono">{{ activeTask.data.value.status === 'succeeded' || activeTask.data.value.status === 'reconciling_target' ? '✓' : '03' }}</span> 自动 Commit 与执行
+        </li>
+        <li :class="{ done: activeTask.data.value.status === 'succeeded', current: activeTask.data.value.status === 'reconciling_target' }">
+          <span class="mono">{{ activeTask.data.value.status === 'succeeded' ? '✓' : '04' }}</span> 全表聚合对账
+        </li>
       </ol>
       <p class="small">
         当前阶段：<strong>{{ TASK_STATUS_LABEL[activeTask.data.value.status] || activeTask.data.value.status }}</strong>
-        <span v-if="activeTask.data.value.pipeline_run_id"> · 迁移方案 <span class="mono">{{ shortId(activeTask.data.value.pipeline_run_id) }}</span></span>
-        <span v-if="activeTask.data.value.execution_run_id"> · 执行记录 <span class="mono">{{ shortId(activeTask.data.value.execution_run_id) }}</span></span>
+        <span v-if="activeTask.data.value.pipeline_version_id"> · 冻结版本 <RouterLink :to="`/versions/${activeTask.data.value.pipeline_version_id}`" class="mono">{{ shortId(activeTask.data.value.pipeline_version_id) }}</RouterLink></span>
+        <span v-if="activeTask.data.value.preparation_id"> · 准备单 <RouterLink :to="`/approvals/${activeTask.data.value.preparation_id}`" class="mono">{{ shortId(activeTask.data.value.preparation_id) }}</RouterLink></span>
+        <span v-if="activeTask.data.value.execution_run_id"> · 执行记录 <RouterLink :to="`/runs/${activeTask.data.value.execution_run_id}`" class="mono">{{ shortId(activeTask.data.value.execution_run_id) }}</RouterLink></span>
       </p>
       <Feedback v-if="activeTask.data.value.error" :error="activeTask.data.value.error" />
 
@@ -211,17 +313,44 @@ function selectTask(event: Event) {
         </details>
       </div>
 
-      <div v-if="activeTask.data.value.status === 'awaiting_execution'" class="sub-card stack-sm">
-        <strong class="small">3. 迁移后全表聚合对账（须关联已成功执行的 ExecutionRun）</strong>
-        <p class="small muted">先在「版本与质量 → 审批 → 运行」完成受管执行，然后选择对应成功 ExecutionRun 执行 COUNT / NULL COUNT / SUM 全表聚合对账。</p>
+      <div v-if="activeTask.data.value.status === 'awaiting_approval'" class="sub-card stack-sm">
+        <strong class="small">2. 等待人工双维审批（数据审批 + 安全审批）</strong>
+        <p class="small muted">系统已自动完成 Gate 门禁校验、不可变版本冻结与准备单创建。两项人工审批全部通过后，编排器将自动 Commit、触发受管执行并在成功后自动执行全表聚合对账。</p>
         <div class="actions">
-          <select v-model="selectedExecRunId">
+          <RouterLink v-if="activeTask.data.value.preparation_id" :to="`/approvals/${activeTask.data.value.preparation_id}`" class="btn btn-primary">前往审批工作台</RouterLink>
+          <RouterLink v-if="activeTask.data.value.pipeline_version_id" :to="`/versions/${activeTask.data.value.pipeline_version_id}`" class="btn">查看冻结版本</RouterLink>
+        </div>
+      </div>
+
+      <div v-else-if="activeTask.data.value.status === 'executing_migration' || activeTask.data.value.status === 'reconciling_target'" class="sub-card stack-sm">
+        <strong class="small">{{ activeTask.data.value.status === 'reconciling_target' ? '4. 正在自动执行全表聚合对账…' : '3. 已自动 Commit，受管迁移执行中…' }}</strong>
+        <p class="small muted">页面会自动刷新任务进度。ExecutionRun 成功后系统将自动触发源/目标全表 COUNT / NULL COUNT / SUM 对账，无需手动选择执行记录。</p>
+        <div class="actions">
+          <RouterLink v-if="activeTask.data.value.execution_run_id" :to="`/runs/${activeTask.data.value.execution_run_id}`" class="btn">查看运行详情</RouterLink>
+          <button type="button" class="btn" :disabled="activeTask.loading.value" @click="activeTask.reload()">立即刷新状态</button>
+        </div>
+      </div>
+
+      <div v-else-if="activeTask.data.value.status === 'failed' && (activeTask.data.value.execution_run_id || activeTask.data.value.preparation_id)" class="sub-card stack-sm">
+        <strong class="small">任务异常恢复</strong>
+        <p class="small muted">若底层执行或对账临时异常，可在排查后点击下方按钮按原状态门禁恢复推进。</p>
+        <div class="actions">
+          <button type="button" class="btn btn-primary" :disabled="action.busy.value" @click="retryTask">恢复推进 Hybrid 任务</button>
+          <RouterLink v-if="activeTask.data.value.execution_run_id" :to="`/runs/${activeTask.data.value.execution_run_id}`" class="btn">查看执行记录</RouterLink>
+        </div>
+      </div>
+
+      <div v-else-if="activeTask.data.value.status === 'awaiting_execution'" class="sub-card stack-sm">
+        <strong class="small">3. 迁移后全表聚合对账</strong>
+        <p class="small muted">当前任务已进入待对账阶段。若已自动绑定 ExecutionRun 可直接触发对账。</p>
+        <div class="actions">
+          <select v-if="!activeTask.data.value.execution_run_id" v-model="selectedExecRunId">
             <option value="">选择已成功的 ExecutionRun</option>
             <option v-for="r in runs.data.value ?? []" :key="r.id" :value="r.id">
               {{ shortId(r.id) }} · {{ r.environment }} · {{ r.read_rows }} 行
             </option>
           </select>
-          <button type="button" class="btn btn-primary" :disabled="action.busy.value || !selectedExecRunId" @click="reconcile">
+          <button type="button" class="btn btn-primary" :disabled="action.busy.value || !(activeTask.data.value.execution_run_id || selectedExecRunId)" @click="reconcile">
             {{ action.busy.value ? '正在对账…' : '执行全表数据对账' }}
           </button>
         </div>
@@ -279,8 +408,9 @@ function selectTask(event: Event) {
       </div>
     </section>
 
-    <div class="two-col two-col-left">
+    <div :class="isHybridLocked ? 'stack' : 'two-col two-col-left'">
       <GenerationForm
+        v-if="!isHybridLocked"
         :sources="sources.data.value ?? []"
         :busy="action.busy.value"
         :editable="role === 'maker'"
@@ -307,11 +437,15 @@ function selectTask(event: Event) {
 <style scoped>
 .toolbar-row{display:flex;flex-wrap:wrap;gap:16px}
 .history-select{min-width:260px;max-width:470px;flex:1}
+.hybrid-list{display:flex;flex-direction:column;gap:10px}
+.hybrid-card{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:var(--canvas);flex-wrap:wrap}
+.hybrid-card-main{display:flex;flex-direction:column;gap:4px;min-width:240px;flex:1}
 .hybrid-panel{border-left:3px solid #111827}
-.hybrid-steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.hybrid-steps li{display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:6px;background:var(--canvas);font-size:12px;color:var(--muted)}
-.hybrid-steps li.current{border-color:#000;color:#000;background:#fff;font-weight:600}
-.hybrid-steps li.done{border-color:#000;color:#000}
+.hybrid-steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.hybrid-steps li{display:flex;align-items:center;gap:8px;padding:9px 12px;border:1px solid var(--line);border-radius:6px;background:var(--canvas);font-size:12px;color:var(--muted)}
+.hybrid-steps li.current{border-color:#111827;color:#fff;background:#111827;font-weight:600}
+.hybrid-steps li.done{border-color:#16a34a;color:#166534;background:#f0fdf4;font-weight:600}
+.hybrid-steps li.err{border-color:#dc2626;color:#991b1b;background:#fef2f2;font-weight:600}
 @media(max-width:760px){.hybrid-steps{grid-template-columns:1fr}}
 .sub-card{background:var(--canvas);border:1px solid var(--line);border-radius:6px;padding:12px}
 .badge{font-size:12px;padding:3px 8px;border-radius:4px;font-weight:600}

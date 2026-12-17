@@ -65,6 +65,8 @@ class EtlaTaskOut(BaseModel):
     pre_analysis_query_id: uuid.UUID | None = None
     post_analysis_query_id: uuid.UUID | None = None
     pipeline_run_id: uuid.UUID | None = None
+    pipeline_version_id: uuid.UUID | None = None
+    preparation_id: uuid.UUID | None = None
     execution_run_id: uuid.UUID | None = None
     analysis_evidence: dict[str, Any] | None = None
     reconciliation_report: dict[str, Any] | None = None

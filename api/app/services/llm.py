@@ -156,7 +156,13 @@ class DeepSeekClient:
     ) -> None:
         from openai import OpenAI  # 延迟导入，便于 fake 后端零依赖运行
 
-        self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout_seconds)
+        self._client = OpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=timeout_seconds,
+            # 显式关闭 SDK 隐式长重试：单次超时不应静默叠加 3 倍等待，失败策略由上层受控处理。
+            max_retries=0,
+        )
         self._model = model
 
     def _payload(
@@ -178,6 +184,9 @@ class DeepSeekClient:
         if tools:
             body["tools"] = [tool.to_openai_dict() for tool in tools]
             body["tool_choice"] = "auto"
+        if "qwen3" in self._model.lower():
+            # Qwen3 系列默认深度思考会显著拉长结构化 JSON / 工具调用耗时，显式关闭以防超时。
+            body["extra_body"] = {"enable_thinking": False}
         return body
 
     def _create_completion(

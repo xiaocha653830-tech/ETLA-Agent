@@ -28,7 +28,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.core.config import settings
-from app.core.errors import ModelOutputInvalid
+from app.core.errors import AppError, ModelOutputInvalid
 from app.registry.catalog import get_operator
 from app.services.agent_tools import (
     DEFAULT_MAX_TOOL_CALLS,
@@ -257,6 +257,7 @@ def build_generation_graph(
                 source_context=state["source_context"],
                 target_context=state["target_context"],
                 clarifications=clarifications,
+                analysis_evidence=str(state.get("analysis_evidence_text") or ""),
             ),
             registry=registry,
             max_tool_calls=max_tool_calls,
@@ -305,6 +306,7 @@ def build_generation_graph(
                 source_context=state["source_context"],
                 target_context=state["target_context"],
                 clarifications=state.get("clarifications") or {},
+                analysis_evidence=str(state.get("analysis_evidence_text") or ""),
             )
         )
 
@@ -397,6 +399,7 @@ def build_generation_graph(
                 steps=state.get("steps") or [],
                 source_context=state["source_context"],
                 target_context=state["target_context"],
+                clarifications=state.get("clarifications") or {},
                 mapping_candidates=mapping_candidates_text,
                 analysis_evidence=str(state.get("analysis_evidence_text") or ""),
             )
@@ -499,6 +502,34 @@ def build_generation_graph(
         attempts = int(state.get("repair_attempts") or 0)
         warnings = list(state.get("warnings") or [])
 
+        # 若目标端已完成探查但方案指向的目标表在目标库中并不存在，LLM 改写 JSON 无法凭空建表：
+        # 直接短路跳过反思修复（防超时），并给出明确可操作提示。
+        target_table = str((state.get("plan") or {}).get("target_table") or "").strip()
+        target_existing_tables = [t for t in target.table_names if t]
+        missing_target_table = bool(
+            not report_dict["passed"]
+            and not render_error
+            and target_existing_tables
+            and (not target_table or target_table not in target_existing_tables)
+        )
+        if missing_target_table:
+            preview = "、".join(target_existing_tables[:8])
+            if len(target_existing_tables) > 8:
+                preview += f" 等共 {len(target_existing_tables)} 张表"
+            msg = (
+                f"目标表「{target_table or '(未指定)'}」在目标数据源中尚未真实存在"
+                f"（当前已探查表：{preview}）。受管迁移要求目标表已在目标库真实存在"
+                "（用于 Schema 对齐校验与影子表原子发布），请先在目标库建表并重新执行"
+                "「元数据探查」，或改选上述已存在的目标表。"
+            )
+            if msg not in warnings:
+                warnings.append(msg)
+            return {
+                "gate_report": report_dict,
+                "warnings": warnings,
+                "repair_attempts": max_repair_attempts,
+            }
+
         if not report_dict["passed"] and attempts >= max_repair_attempts:
             if render_error:
                 # 兜底硬约束：Plan 虽产出但 Config 最终仍无法渲染，整次 Generate 必须算失败。
@@ -531,18 +562,30 @@ def build_generation_graph(
         ]
 
         plan = dict(state["plan"])
-        response = llm.complete_json(
-            build_repair_messages(
-                requirement=state["requirement"],
-                plan=plan,
-                failed_checks=failed_checks,
-                source_context=state["source_context"],
-                target_context=state["target_context"],
-                attempt=attempt,
-            )
-        )
-
         warnings = list(state.get("warnings") or [])
+        try:
+            response = llm.complete_json(
+                build_repair_messages(
+                    requirement=state["requirement"],
+                    plan=plan,
+                    failed_checks=failed_checks,
+                    source_context=state["source_context"],
+                    target_context=state["target_context"],
+                    attempt=attempt,
+                )
+            )
+        except AppError as exc:
+            # 反思修复属于尽力增强：超时或模型异常时降级保底，保留上游已产出的方案与门禁报告
+            logger.warning("第 %d 轮自动反思修复失败，已降级保留原方案：%s", attempt, exc.message)
+            warnings.append(
+                f"第 {attempt} 轮自动反思修复未完成（{exc.message}），"
+                "已保留当前方案与门禁报告供人工复核。"
+            )
+            return {
+                "repair_attempts": max_repair_attempts,
+                "warnings": warnings,
+            }
+
         repair_summary = str(response.get("repair_summary") or "").strip()[:300]
 
         # 1) 算子链修复：同样受 M4 注册表硬边界保护，禁止通过修复循环引入未注册算子。

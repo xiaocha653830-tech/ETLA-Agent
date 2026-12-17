@@ -20,6 +20,7 @@ from app.schemas.orchestrator import (
     ReconcileHybridTaskRequest,
 )
 from app.services.etla_orchestrator import (
+    advance_hybrid_after_approval,
     classify_etla_intent,
     confirm_hybrid_migration,
     create_and_dispatch_task,
@@ -119,6 +120,23 @@ def retry_task(task_id: uuid.UUID, user: CurrentUser, db: DbSession) -> EtlaTask
     if task.status is not EtlaTaskStatus.FAILED:
         raise ResourceConflict(f"任务当前状态为 {task.status.value}，仅失败任务支持恢复重试")
 
+    if task.resolved_intent == "hybrid" and task.execution_run_id is not None:
+        return reconcile_hybrid_task(
+            db,
+            task=task,
+            payload=ReconcileHybridTaskRequest(execution_run_id=task.execution_run_id),
+            user=user,
+        )
+    if (
+        task.resolved_intent == "hybrid"
+        and task.preparation_id is not None
+        and task.execution_run_id is None
+    ):
+        updated = advance_hybrid_after_approval(
+            db, preparation_id=task.preparation_id, actor_user_id=user.id
+        )
+        if updated is not None:
+            return updated
     if task.resolved_intent == "hybrid" and task.pipeline_run_id is not None:
         return reconcile_hybrid_task(
             db,

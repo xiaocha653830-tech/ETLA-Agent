@@ -95,7 +95,10 @@ EVENT_ANALYSIS_FAILED = "analysis.failed"
 EVENT_ANALYSIS_TIMEOUT = "analysis.timeout"
 EVENT_ORCHESTRATOR_TASK_CREATED = "orchestrator.task_created"
 EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED = "orchestrator.migration_confirmed"
+EVENT_ORCHESTRATOR_AUTO_PREPARED = "orchestrator.auto_prepared"
+EVENT_ORCHESTRATOR_AUTO_COMMITTED = "orchestrator.auto_committed"
 EVENT_ORCHESTRATOR_RECONCILED = "orchestrator.reconciled"
+EVENT_ORCHESTRATOR_TASK_REJECTED = "orchestrator.task_rejected"
 EVENT_ORCHESTRATOR_TASK_FAILED = "orchestrator.task_failed"
 
 # 终态事件按状态拼出：``execution.succeeded`` / ``execution.failed`` / ``execution.cancelled``。

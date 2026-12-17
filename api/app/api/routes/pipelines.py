@@ -487,9 +487,32 @@ def resume(
     if not payload.answers:
         raise ResourceConflict("未提供任何补充信息")
 
-    return _run_graph(
-        db, run, user, resume_value={"answers": payload.answers}
+    try:
+        result = _run_graph(
+            db, run, user, resume_value={"answers": payload.answers}
+        )
+    except Exception as exc:
+        from app.services.etla_orchestrator import advance_hybrid_after_plan_ready
+
+        advance_hybrid_after_plan_ready(
+            db,
+            pipeline_run_id=run.id,
+            gen_status="failed",
+            gen_error=exc.message if isinstance(exc, AppError) else str(exc),
+            user=user,
+        )
+        raise
+
+    from app.services.etla_orchestrator import advance_hybrid_after_plan_ready
+
+    advance_hybrid_after_plan_ready(
+        db,
+        pipeline_run_id=run.id,
+        gen_status=result.status.value,
+        gen_error=result.error or result.unsupported_reason,
+        user=user,
     )
+    return result
 
 
 @router.get("/{run_id}", response_model=GenerationResult)

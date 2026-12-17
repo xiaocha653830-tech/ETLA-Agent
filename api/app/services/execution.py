@@ -128,6 +128,16 @@ def record_event(
 # --------------------------------------------------------------------------
 
 
+def _notify_hybrid_orchestrator(db: Session, run_id: uuid.UUID, *, actor: str) -> None:
+    """通知 Unified Orchestrator 同步关联 Hybrid 任务（非 Hybrid 运行无开销，异常不阻断执行层）。"""
+    try:
+        from app.services.etla_orchestrator import sync_hybrid_task_for_execution
+
+        sync_hybrid_task_for_execution(db, run_id=run_id, actor=actor)
+    except Exception:  # noqa: BLE001
+        logger.exception("同步 Hybrid 任务状态异常 run=%s", run_id)
+
+
 def claim_run(
     db: Session,
     *,
@@ -162,7 +172,10 @@ def claim_run(
         return None
 
     db.commit()
-    return db.get(ExecutionRun, run_id)
+    claimed = db.get(ExecutionRun, run_id)
+    if claimed is not None:
+        _notify_hybrid_orchestrator(db, claimed.id, actor=f"worker:{worker_id}")
+    return claimed
 
 
 def load_command(db: Session, run_id: uuid.UUID) -> ExecutionCommand:
@@ -464,6 +477,7 @@ def mark_succeeded(
             "rejected_rows": outcome.rejected_rows,
         },
     )
+    _notify_hybrid_orchestrator(db, finished.id, actor=f"worker:{worker_id}")
     return finished
 
 
@@ -511,7 +525,7 @@ def mark_failed(
     **错误文案走受控路径**：调用方传入的应是稳定的分类文案，而不是底层异常
     的原始字符串——原始字符串可能带上连接信息，且会随依赖版本变化。
     """
-    return _finish(
+    finished = _finish(
         db,
         run,
         worker_id=worker_id,
@@ -520,13 +534,15 @@ def mark_failed(
         status=ExecutionRunStatus.FAILED,
         error=error[:512],
     )
+    _notify_hybrid_orchestrator(db, finished.id, actor=f"worker:{worker_id}")
+    return finished
 
 
 def mark_cancelled(
     db: Session, run: ExecutionRun, *, worker_id: uuid.UUID, reason: str
 ) -> ExecutionRun:
     """协作式取消：由持有租约的 Worker 自己停在安全点上（FR-29）。"""
-    return _finish(
+    finished = _finish(
         db,
         run,
         worker_id=worker_id,
@@ -535,6 +551,8 @@ def mark_cancelled(
         status=ExecutionRunStatus.CANCELLED,
         error=None,
     )
+    _notify_hybrid_orchestrator(db, finished.id, actor=f"worker:{worker_id}")
+    return finished
 
 
 def mark_budget_exceeded(
@@ -570,6 +588,7 @@ def mark_budget_exceeded(
         message="超预算硬中断，已保存失败快照",
         output_snapshot=snapshot,
     )
+    _notify_hybrid_orchestrator(db, finished.id, actor=f"worker:{worker_id}")
     return finished
 
 
@@ -704,6 +723,7 @@ def request_cancel(db: Session, *, run: ExecutionRun, user_id: uuid.UUID) -> Exe
         record_event(
             db, run, EVENT_CANCELLED, message=f"由 {user_id} 取消（尚未开始执行）"
         )
+        _notify_hybrid_orchestrator(db, run.id, actor=f"user:{user_id}")
         return run
 
     run.cancel_requested = True
@@ -774,6 +794,7 @@ def cancel_unstarted(
         payload={"reason": reason},
     )
     record_event(db, run, EVENT_CANCELLED, message=f"由 {actor} 取消：{reason}"[:512])
+    _notify_hybrid_orchestrator(db, run.id, actor=actor)
     return run
 
 

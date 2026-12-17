@@ -64,6 +64,9 @@ _PARSE_SYSTEM = """你是 ETL 数据集成平台的【需求解析器】。
 7. 若初始表清单被截断或需要核对完整字段/类型兼容性/数据库方言约束，
    优先调用提供的只读探查工具（list_tables、describe_table、check_type_compatibility、
    query_dialect_skill），不要盲猜；信息充分后再输出最终 JSON 对象。
+8. 当前平台不支持自动新建目标表（目标表必须已在目标库真实存在）。不要主动引导用户「新建表」
+   或追问新建表名；若用户明确要求写入目标库不存在的新表，直接将用户指定的表名写入 target_table
+   并保持 need_clarification 为空，由下游门禁明确提示用户先在目标库建表。
 
 输出 JSON 结构：
 {
@@ -86,12 +89,19 @@ def build_parse_messages(
     source_context: str,
     target_context: str,
     clarifications: dict[str, Any] | None = None,
+    analysis_evidence: str = "",
 ) -> list[Message]:
     parts = [
         f"【源端数据源】\n{source_context}",
         f"【目标端数据源】\n{target_context}",
         f"【用户需求】\n{requirement}",
     ]
+    if analysis_evidence.strip():
+        parts.append(
+            analysis_evidence.strip()
+            + "\n（以上前置分析 SQL 与字段口径已经只读执行验证，可直接作为源表关联与聚合口径参考，"
+            "不要重复向用户追问其中已明确的源表关联或转换 SQL。）"
+        )
     if clarifications:
         answered = "\n".join(f"- {key}：{value}" for key, value in clarifications.items())
         parts.append(f"【用户已补充的参数】\n{answered}")
@@ -135,6 +145,7 @@ def build_operator_messages(
     source_context: str,
     target_context: str,
     clarifications: dict[str, Any] | None = None,
+    analysis_evidence: str = "",
 ) -> list[Message]:
     # 每次调用都从当前注册表渲染，新增或下线算子后无需同步维护另一份提示词清单。
     system = _OPERATOR_SYSTEM.replace(_MANIFEST_PLACEHOLDER, render_registry_manifest())
@@ -145,6 +156,8 @@ def build_operator_messages(
         f"【原始需求】\n{requirement}",
         f"【已解析的参数】\n{parsed}",
     ]
+    if analysis_evidence.strip():
+        lines.append(analysis_evidence.strip())
     if clarifications:
         lines.append(f"【用户补充】\n{clarifications}")
     lines.append(
@@ -203,6 +216,7 @@ def build_plan_messages(
     steps: list[dict[str, Any]],
     source_context: str,
     target_context: str,
+    clarifications: dict[str, Any] | None = None,
     mapping_candidates: str = "",
     analysis_evidence: str = "",
 ) -> list[Message]:
@@ -212,6 +226,9 @@ def build_plan_messages(
         f"【已解析的需求】\n{parsed}",
         f"【已确定的算子链】\n{steps}",
     ]
+    if clarifications:
+        answered = "\n".join(f"- {key}：{value}" for key, value in clarifications.items())
+        blocks.append(f"【用户已补充确认的参数（必须严格遵守，不要忽略或改写）】\n{answered}")
     if analysis_evidence.strip():
         blocks.append(analysis_evidence.strip())
     if mapping_candidates.strip():

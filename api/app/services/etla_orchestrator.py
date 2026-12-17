@@ -13,23 +13,28 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import ensure_role, require_project_member
 from app.api.routes import analysis as analysis_route
 from app.api.routes import pipelines as pipelines_route
+from app.api.routes import versions as versions_route
+from app.core.config import settings
 from app.core.errors import AppError, ResourceConflict, ResourceNotFound
 from app.models.analysis import AnalysisQuery, AnalysisQueryStatus, AnalysisSession
+from app.models.approval import Preparation, PreparationStatus
 from app.models.datasource import Datasource
 from app.models.etla_task import EtlaTask, EtlaTaskMode, EtlaTaskStatus
 from app.models.execution import ExecutionRun, ExecutionRunStatus
 from app.models.identity import User, UserRole
-from app.models.version import PipelineVersion
+from app.models.version import PipelineVersion, VersionStatus
 from app.schemas.orchestrator import (
     ConfirmHybridMigrationRequest,
     CreateEtlaTaskRequest,
@@ -40,14 +45,27 @@ from app.schemas.pipeline import AnalysisEvidenceContext, GenerateRequest
 from app.services.analysis import runtime as analysis_runtime
 from app.services.analysis.engine import run_analysis_query
 from app.services.analysis.executor import execute_readonly_query
+from app.services.approval import create_preparation
 from app.services.audit import (
+    EVENT_ORCHESTRATOR_AUTO_COMMITTED,
+    EVENT_ORCHESTRATOR_AUTO_PREPARED,
     EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED,
     EVENT_ORCHESTRATOR_RECONCILED,
     EVENT_ORCHESTRATOR_TASK_CREATED,
     EVENT_ORCHESTRATOR_TASK_FAILED,
+    EVENT_ORCHESTRATOR_TASK_REJECTED,
     record_audit,
 )
+from app.services.commit import commit_preparation
 from app.services.field_mapping import classify_sql_type, is_valid_field_identifier
+from app.services.gate import run_gate
+from app.services.query_schema import (
+    extract_jdbc_query_schema,
+    extract_jdbc_source_query,
+)
+from app.services.versioning import freeze_version
+
+logger = logging.getLogger(__name__)
 
 EtlaIntent = Literal["analysis", "migration", "hybrid"]
 
@@ -215,14 +233,13 @@ def _run_aggregate_query(
     table_name: str,
     fields: list[str],
     sum_flags: list[bool],
-    user: User,
+    actor: str,
+    source_subquery: str | None = None,
 ) -> dict[str, Any]:
-    """对单端表执行明确的只读全表聚合查询（COUNT + NULL COUNT + 数值列 SUM）。"""
+    """对单端表或受控多表源子查询执行只读全表聚合查询（COUNT + NULL COUNT + 数值列 SUM）。"""
     profile = analysis_runtime.require_valid_profile(db, datasource.id)
     endpoint = analysis_runtime.build_endpoint_for_profile(datasource, profile)
     allowed_tables = {t.strip() for t in endpoint.table_names if t and t.strip()}
-    if table_name not in allowed_tables:
-        raise ResourceConflict(f"对账目标表 {table_name} 不在数据源授权表白名单内")
 
     select_items = ["COUNT(*) AS __row_count"]
     for idx, (col, do_sum) in enumerate(zip(fields, sum_flags, strict=True)):
@@ -232,7 +249,13 @@ def _run_aggregate_query(
         if do_sum:
             select_items.append(f"SUM({col}) AS __sum_{idx}")
 
-    sql = f"SELECT {', '.join(select_items)} FROM {table_name} LIMIT 1"
+    if source_subquery:
+        clean_sub = source_subquery.strip().rstrip(";").strip()
+        sql = f"SELECT {', '.join(select_items)} FROM ({clean_sub}) AS __reconcile_src LIMIT 1"
+    else:
+        if table_name not in allowed_tables:
+            raise ResourceConflict(f"对账目标表 {table_name} 不在数据源授权表白名单内")
+        sql = f"SELECT {', '.join(select_items)} FROM {table_name} LIMIT 1"
     cfg = datasource.config or {}
     default_schema = str(cfg.get("schema") or cfg.get("database") or "").strip() or None
 
@@ -248,7 +271,7 @@ def _run_aggregate_query(
             datasource_type=datasource.type.value,
             default_schema=default_schema,
             audit_db=db,
-            actor=f"user:{user.id}",
+            actor=actor,
             project_id=datasource.project_id,
             datasource_id=datasource.id,
         )
@@ -263,7 +286,7 @@ def _run_full_table_reconciliation(
     *,
     task: EtlaTask,
     exec_run: ExecutionRun,
-    user: User,
+    actor: str,
 ) -> dict[str, Any]:
     """基于已执行版本 EtlPlan 的明确表/字段映射执行迁移前后全表聚合对账。
 
@@ -307,6 +330,17 @@ def _run_full_table_reconciliation(
     tgt_ep = analysis_runtime.build_endpoint_for_profile(tgt_ds, tgt_profile)
     src_col_map = src_ep.column_map(source_table)
     tgt_col_map = tgt_ep.column_map(target_table)
+
+    # 支持多表 JOIN / 聚合 JDBC query：复用 sqlglot AST 推导虚拟源列，并用子查询执行源端全表聚合对账
+    src_subquery: str | None = None
+    jdbc_query = extract_jdbc_source_query(plan)
+    if jdbc_query:
+        q_schema = extract_jdbc_query_schema(jdbc_query, src_ep)
+        if not q_schema.errors and q_schema.columns and (
+            q_schema.is_multi_table_or_aggregate or not src_col_map
+        ):
+            src_col_map = q_schema.columns
+            src_subquery = jdbc_query
 
     raw_mappings = list(plan.get("field_mappings") or [])
     pairs: list[tuple[str, str, bool, str | None]] = []
@@ -354,7 +388,8 @@ def _run_full_table_reconciliation(
         table_name=source_table,
         fields=[p[0] for p in pairs],
         sum_flags=[p[2] for p in pairs],
-        user=user,
+        actor=actor,
+        source_subquery=src_subquery,
     )
     tgt_row = _run_aggregate_query(
         db,
@@ -362,7 +397,7 @@ def _run_full_table_reconciliation(
         table_name=target_table,
         fields=[p[1] for p in pairs],
         sum_flags=[p[2] for p in pairs],
-        user=user,
+        actor=actor,
     )
 
     src_count = int(src_row.get("__row_count") or 0)
@@ -750,6 +785,214 @@ def _require_succeeded_execution_run(
     return exec_run
 
 
+def _lock_if_supported(db: Session, stmt):
+    """在 PostgreSQL 上加行级排他锁防并发重复推进；SQLite 跳过 FOR UPDATE。"""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        return stmt.with_for_update()
+    return stmt
+
+
+def _find_draft_version_for_run(db: Session, run_id: uuid.UUID) -> PipelineVersion | None:
+    return db.scalar(
+        select(PipelineVersion)
+        .where(PipelineVersion.run_id == run_id)
+        .order_by(PipelineVersion.created_at.desc())
+        .limit(1)
+    )
+
+
+def _auto_gate_and_freeze(
+    db: Session, *, version: PipelineVersion, user: User
+) -> PipelineVersion:
+    """复用现有 Gate 与版本冻结能力（与 API-05 /versions/{id}/freeze 完全一致）。"""
+    source = versions_route._endpoint_for(db, version, is_source=True, user=user)
+    target = versions_route._endpoint_for(db, version, is_source=False, user=user)
+    report = run_gate(
+        plan=version.etl_plan or {},
+        config=version.config or "",
+        source=source,
+        target=target,
+        strict=settings.app_env != "dev",
+    )
+    return freeze_version(db, version=version, report=report)
+
+
+def _finalize_hybrid_after_generation(
+    db: Session,
+    *,
+    task: EtlaTask,
+    pipeline_run_id: uuid.UUID,
+    gen_status: str,
+    gen_error: str | None,
+    user: User,
+) -> EtlaTask:
+    """在 ETL Plan 生成（首次或澄清 resume）结束后推进 Hybrid：Gate → 冻结 → 创建准备单。"""
+    task.pipeline_run_id = pipeline_run_id
+    _append_step(
+        task,
+        "hybrid_migration_plan",
+        gen_status,
+        {"pipeline_run_id": str(pipeline_run_id)},
+    )
+
+    # 需要人工澄清时停在确认阶段，不强行冻结也不建准备单
+    if gen_status == "interrupted":
+        task.status = EtlaTaskStatus.AWAITING_CONFIRMATION
+        db.commit()
+        db.refresh(task)
+        return task
+
+    if gen_status != "succeeded":
+        task.status = EtlaTaskStatus.FAILED
+        task.error = (gen_error or "迁移方案生成失败")[:512]
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_TASK_FAILED,
+            actor=f"user:{user.id}",
+            project_id=task.project_id,
+            payload={"task_id": str(task.id), "error": task.error},
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    version = _find_draft_version_for_run(db, pipeline_run_id)
+    if version is None:
+        task.status = EtlaTaskStatus.FAILED
+        task.error = "迁移方案已生成但未找到对应的草稿版本"
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_TASK_FAILED,
+            actor=f"user:{user.id}",
+            project_id=task.project_id,
+            payload={"task_id": str(task.id), "error": task.error},
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    task.pipeline_version_id = version.id
+
+    # 自动执行 Gate 校验与版本冻结：门禁不通过时绝不创建准备单
+    try:
+        frozen = _auto_gate_and_freeze(db, version=version, user=user)
+    except ResourceConflict as exc:
+        db.refresh(version)
+        is_gate_rejected = version.status is VersionStatus.REJECTED
+        task.status = EtlaTaskStatus.REJECTED if is_gate_rejected else EtlaTaskStatus.FAILED
+        task.error = exc.message[:512]
+        _append_step(
+            task,
+            "hybrid_gate_freeze",
+            "rejected" if is_gate_rejected else "failed",
+            {"version_id": str(version.id), "error": task.error},
+        )
+        record_audit(
+            db,
+            event_type=(
+                EVENT_ORCHESTRATOR_TASK_REJECTED
+                if is_gate_rejected
+                else EVENT_ORCHESTRATOR_TASK_FAILED
+            ),
+            actor=f"user:{user.id}",
+            project_id=task.project_id,
+            version_id=version.id,
+            payload={
+                "task_id": str(task.id),
+                "stage": "gate_freeze",
+                "error": task.error,
+            },
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    _append_step(
+        task,
+        "hybrid_gate_freeze",
+        "succeeded",
+        {"version_id": str(frozen.id), "sha256": frozen.sha256},
+    )
+
+    # 冻结成功后自动创建准备单（幂等复用 create_preparation）并进入等待双维人工审批
+    preparation = create_preparation(db, version=frozen, user_id=user.id)
+    task.preparation_id = preparation.id
+    task.status = EtlaTaskStatus.AWAITING_APPROVAL
+    _append_step(
+        task,
+        "hybrid_prepare",
+        "succeeded",
+        {
+            "preparation_id": str(preparation.id),
+            "risk_level": preparation.risk_level.value,
+            "missing_dimensions": list(preparation.missing_dimensions),
+        },
+    )
+    record_audit(
+        db,
+        event_type=EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED,
+        actor=f"user:{user.id}",
+        project_id=task.project_id,
+        version_id=frozen.id,
+        preparation_id=preparation.id,
+        payload={
+            "task_id": str(task.id),
+            "pipeline_run_id": str(pipeline_run_id),
+            "pipeline_version_id": str(frozen.id),
+            "preparation_id": str(preparation.id),
+            "pre_analysis_query_id": (
+                str(task.pre_analysis_query_id) if task.pre_analysis_query_id else None
+            ),
+        },
+    )
+    record_audit(
+        db,
+        event_type=EVENT_ORCHESTRATOR_AUTO_PREPARED,
+        actor=f"user:{user.id}",
+        project_id=task.project_id,
+        version_id=frozen.id,
+        preparation_id=preparation.id,
+        payload={
+            "task_id": str(task.id),
+            "risk_level": preparation.risk_level.value,
+        },
+    )
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def advance_hybrid_after_plan_ready(
+    db: Session,
+    *,
+    pipeline_run_id: uuid.UUID,
+    gen_status: str,
+    gen_error: str | None,
+    user: User,
+) -> EtlaTask | None:
+    """澄清续跑完成后，自动续接关联 Hybrid 任务的门禁冻结与审批单创建。"""
+    task = db.scalar(
+        _lock_if_supported(
+            db,
+            select(EtlaTask).where(
+                EtlaTask.pipeline_run_id == pipeline_run_id,
+                EtlaTask.resolved_intent == "hybrid",
+            ),
+        )
+    )
+    if task is None or task.preparation_id is not None:
+        return task
+    return _finalize_hybrid_after_generation(
+        db,
+        task=task,
+        pipeline_run_id=pipeline_run_id,
+        gen_status=gen_status,
+        gen_error=gen_error,
+        user=user,
+    )
+
+
 def confirm_hybrid_migration(
     db: Session,
     *,
@@ -757,13 +1000,17 @@ def confirm_hybrid_migration(
     payload: ConfirmHybridMigrationRequest,
     user: User,
 ) -> EtlaTask:
-    """Hybrid 阶段 2：用户确认/修改迁移需求后，将 Analysis 证据注入 ETL Engine 生成 Plan。"""
+    """Hybrid 阶段 2：确认迁移需求 → 生成 Plan → 自动 Gate 冻结 → 创建准备单 → 等待审批。"""
     membership = require_project_member(task.project_id, user, db)
     ensure_role(membership, UserRole.MAKER)
 
     if task.resolved_intent != "hybrid":
         raise ResourceConflict("仅 hybrid 任务支持确认迁移规划阶段")
-    if task.status not in (EtlaTaskStatus.AWAITING_CONFIRMATION, EtlaTaskStatus.FAILED):
+    if task.status not in (
+        EtlaTaskStatus.AWAITING_CONFIRMATION,
+        EtlaTaskStatus.FAILED,
+        EtlaTaskStatus.REJECTED,
+    ):
         raise ResourceConflict(f"任务当前状态为 {task.status.value}，无法确认迁移规划")
 
     _require_succeeded_pre_analysis(db, task)
@@ -804,31 +1051,275 @@ def confirm_hybrid_migration(
             user=user,
             db=db,
         )
-        task.pipeline_run_id = gen.run_id
-        task.status = (
-            EtlaTaskStatus.AWAITING_EXECUTION
-            if gen.status.value in ("succeeded", "interrupted")
-            else EtlaTaskStatus.FAILED
+        return _finalize_hybrid_after_generation(
+            db,
+            task=task,
+            pipeline_run_id=gen.run_id,
+            gen_status=gen.status.value,
+            gen_error=gen.error or gen.unsupported_reason,
+            user=user,
         )
-        if task.status is EtlaTaskStatus.FAILED:
-            task.error = gen.error or gen.unsupported_reason or "迁移方案生成失败"
+    except Exception as exc:
+        task.status = EtlaTaskStatus.FAILED
+        task.error = exc.message[:512] if isinstance(exc, AppError) else str(exc)[:512]
+        _append_step(task, "hybrid_migration_plan", "failed", {"error": task.error})
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_TASK_FAILED,
+            actor=f"user:{user.id}",
+            project_id=task.project_id,
+            payload={"task_id": str(task.id), "error": task.error},
+        )
+        db.commit()
+        raise
+
+
+def advance_hybrid_after_approval(
+    db: Session,
+    *,
+    preparation_id: uuid.UUID,
+    actor_user_id: uuid.UUID,
+) -> EtlaTask | None:
+    """人工审批决定落库后自动推进关联的 Hybrid 任务（非 Hybrid 任务直接返回 None）。
+
+    幂等与并发安全保证：
+      - 同一准备单若已绑定 ``execution_run_id`` 或已存在 ``ExecutionRun``，绝不重复 Commit；
+      - 仅当 ``preparation.status == approved``（数据与安全双维均已通过）时，才复用
+        ``commit_preparation(..., commit=False)`` 同事务创建 ExecutionRun、写入 Outbox
+        并绑定 ``EtlaTask.execution_run_id``；
+      - 任一审批被拒时，将 Hybrid 任务标记为 ``rejected`` 且禁止 Commit。
+    """
+    task = db.scalar(
+        _lock_if_supported(
+            db,
+            select(EtlaTask).where(
+                EtlaTask.preparation_id == preparation_id,
+                EtlaTask.resolved_intent == "hybrid",
+            ),
+        )
+    )
+    if task is None:
+        return None
+
+    if task.status in (EtlaTaskStatus.SUCCEEDED, EtlaTaskStatus.RECONCILING_TARGET):
+        return task
+
+    preparation = db.scalar(
+        _lock_if_supported(db, select(Preparation).where(Preparation.id == preparation_id))
+    )
+    if preparation is None:
+        return task
+    db.refresh(preparation)
+
+    # 幂等兜底：若已存在该准备单对应的 ExecutionRun（例如上次 Commit 后进程崩溃），直接补绑并同步
+    existing_run = db.scalar(
+        select(ExecutionRun)
+        .where(ExecutionRun.preparation_id == preparation.id)
+        .order_by(ExecutionRun.created_at.desc())
+        .limit(1)
+    )
+    if task.execution_run_id is not None or existing_run is not None:
+        run_obj = existing_run or db.get(ExecutionRun, task.execution_run_id)
+        if run_obj is not None:
+            if task.execution_run_id is None:
+                task.execution_run_id = run_obj.id
+                task.status = EtlaTaskStatus.EXECUTING_MIGRATION
+                _append_step(
+                    task,
+                    "hybrid_bind_existing_execution",
+                    "succeeded",
+                    {"execution_run_id": str(run_obj.id)},
+                )
+                db.commit()
+            return sync_hybrid_task_for_execution(
+                db, run_id=run_obj.id, actor=f"user:{actor_user_id}"
+            )
+        return task
+
+    if preparation.status is PreparationStatus.REJECTED:
+        rejected_dims = [
+            a.dimension.value for a in preparation.approvals if a.status == "rejected"
+        ]
+        task.status = EtlaTaskStatus.REJECTED
+        task.error = (
+            f"人工审批未通过（拒绝维度：{', '.join(rejected_dims) or 'unknown'}），已终止自动执行"
+        )
         _append_step(
             task,
-            "hybrid_migration_plan",
-            gen.status.value,
-            {"pipeline_run_id": str(gen.run_id)},
+            "hybrid_approval",
+            "rejected",
+            {"preparation_id": str(preparation.id), "rejected_dimensions": rejected_dims},
         )
         record_audit(
             db,
-            event_type=EVENT_ORCHESTRATOR_MIGRATION_CONFIRMED,
-            actor=f"user:{user.id}",
+            event_type=EVENT_ORCHESTRATOR_TASK_REJECTED,
+            actor=f"user:{actor_user_id}",
             project_id=task.project_id,
+            version_id=task.pipeline_version_id,
+            preparation_id=preparation.id,
             payload={
                 "task_id": str(task.id),
-                "pipeline_run_id": str(gen.run_id),
-                "pre_analysis_query_id": (
-                    str(task.pre_analysis_query_id) if task.pre_analysis_query_id else None
-                ),
+                "stage": "approval",
+                "rejected_dimensions": rejected_dims,
+            },
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    if preparation.status is PreparationStatus.EXPIRED or preparation.is_expired:
+        task.status = EtlaTaskStatus.FAILED
+        task.error = "准备单审批已超时失效，未触发自动执行"
+        _append_step(
+            task,
+            "hybrid_approval",
+            "expired",
+            {"preparation_id": str(preparation.id)},
+        )
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_TASK_FAILED,
+            actor=f"user:{actor_user_id}",
+            project_id=task.project_id,
+            version_id=task.pipeline_version_id,
+            preparation_id=preparation.id,
+            payload={"task_id": str(task.id), "stage": "approval", "error": task.error},
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    if preparation.status is not PreparationStatus.APPROVED:
+        # 仅通过一维：继续等待另一维人工审批
+        task.status = EtlaTaskStatus.AWAITING_APPROVAL
+        _append_step(
+            task,
+            "hybrid_approval",
+            "pending",
+            {
+                "preparation_id": str(preparation.id),
+                "missing_dimensions": list(preparation.missing_dimensions),
+            },
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    # 两项审批全部通过：复用 commit_preparation（同事务绑定 execution_run_id，避免半提交）
+    try:
+        commit_result = commit_preparation(
+            db,
+            preparation=preparation,
+            user_id=actor_user_id,
+            expected_fingerprint=preparation.fingerprint,
+            commit=False,
+        )
+        task.execution_run_id = commit_result.run.id
+        task.status = EtlaTaskStatus.EXECUTING_MIGRATION
+        task.error = None
+        _append_step(
+            task,
+            "hybrid_auto_commit",
+            "succeeded",
+            {
+                "preparation_id": str(preparation.id),
+                "execution_run_id": str(commit_result.run.id),
+                "capability_id": str(commit_result.capability.capability_id),
+            },
+        )
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_AUTO_COMMITTED,
+            actor=f"user:{actor_user_id}",
+            project_id=task.project_id,
+            run_id=commit_result.run.id,
+            version_id=task.pipeline_version_id,
+            preparation_id=preparation.id,
+            payload={
+                "task_id": str(task.id),
+                "execution_run_id": str(commit_result.run.id),
+                "preparation_id": str(preparation.id),
+            },
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+    except Exception as exc:
+        db.rollback()
+        task = db.get(EtlaTask, task.id)
+        if task is not None:
+            task.status = EtlaTaskStatus.FAILED
+            task.error = exc.message[:512] if isinstance(exc, AppError) else str(exc)[:512]
+            _append_step(
+                task,
+                "hybrid_auto_commit",
+                "failed",
+                {"preparation_id": str(preparation_id), "error": task.error},
+            )
+            record_audit(
+                db,
+                event_type=EVENT_ORCHESTRATOR_TASK_FAILED,
+                actor=f"user:{actor_user_id}",
+                project_id=task.project_id,
+                version_id=task.pipeline_version_id,
+                preparation_id=preparation_id,
+                payload={"task_id": str(task.id), "stage": "auto_commit", "error": task.error},
+            )
+            db.commit()
+            db.refresh(task)
+        logger.warning(
+            "Hybrid 自动 Commit 失败 preparation=%s error=%s", preparation_id, exc
+        )
+        return task
+
+
+def _execute_hybrid_reconciliation(
+    db: Session,
+    *,
+    task: EtlaTask,
+    exec_run: ExecutionRun,
+    actor: str,
+    raise_on_error: bool = True,
+) -> EtlaTask:
+    """共享全表聚合对账推进逻辑（供 API 手动触发与 Worker/Maintenance 自动触发共同复用）。"""
+    _require_succeeded_pre_analysis(db, task)
+    verified_run = _require_succeeded_execution_run(db, task, exec_run.id)
+    task.execution_run_id = verified_run.id
+
+    task.status = EtlaTaskStatus.RECONCILING_TARGET
+    task.error = None
+    db.commit()
+
+    try:
+        report = _run_full_table_reconciliation(
+            db, task=task, exec_run=verified_run, actor=actor
+        )
+        task.reconciliation_report = report
+        task.status = EtlaTaskStatus.SUCCEEDED
+        _append_step(
+            task,
+            "hybrid_post_reconcile",
+            "succeeded",
+            {
+                "execution_run_id": str(verified_run.id),
+                "consistent": report["consistent"],
+                "discrepancy_count": len(report.get("discrepancies") or []),
+            },
+        )
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_RECONCILED,
+            actor=actor,
+            project_id=task.project_id,
+            run_id=verified_run.id,
+            version_id=task.pipeline_version_id,
+            preparation_id=task.preparation_id,
+            payload={
+                "task_id": str(task.id),
+                "execution_run_id": str(verified_run.id),
+                "consistent": report["consistent"],
+                "row_count_delta": report.get("row_count_delta"),
+                "discrepancies": (report.get("discrepancies") or [])[:10],
             },
         )
         db.commit()
@@ -837,9 +1328,197 @@ def confirm_hybrid_migration(
     except Exception as exc:
         task.status = EtlaTaskStatus.FAILED
         task.error = exc.message[:512] if isinstance(exc, AppError) else str(exc)[:512]
-        _append_step(task, "hybrid_migration_plan", "failed", {"error": task.error})
+        _append_step(task, "hybrid_post_reconcile", "failed", {"error": task.error})
+        record_audit(
+            db,
+            event_type=EVENT_ORCHESTRATOR_TASK_FAILED,
+            actor=actor,
+            project_id=task.project_id,
+            run_id=verified_run.id,
+            version_id=task.pipeline_version_id,
+            preparation_id=task.preparation_id,
+            payload={"task_id": str(task.id), "stage": "reconcile", "error": task.error},
+        )
         db.commit()
-        raise
+        db.refresh(task)
+        if raise_on_error:
+            raise
+        logger.warning("Hybrid 自动对账异常 task=%s error=%s", task.id, task.error)
+        return task
+
+
+def sync_hybrid_task_for_execution(
+    db: Session,
+    *,
+    run_id: uuid.UUID,
+    actor: str = "system:orchestrator",
+) -> EtlaTask | None:
+    """根据 ExecutionRun 的最新状态推进关联的 Hybrid 任务（幂等）。
+
+    - ``pending`` / ``running`` → 保持或推进为 ``executing_migration``；
+    - ``failed`` / ``cancelled`` → 推进为 ``failed``，禁止进入对账；
+    - ``succeeded`` → 自动执行全表聚合对账并收敛为 ``succeeded``（或对账异常时 ``failed``）。
+    """
+    run = db.get(ExecutionRun, run_id)
+    if run is None:
+        return None
+
+    task = db.scalar(
+        _lock_if_supported(
+            db,
+            select(EtlaTask).where(
+                EtlaTask.execution_run_id == run.id,
+                EtlaTask.resolved_intent == "hybrid",
+            ),
+        )
+    )
+    if task is None and run.preparation_id is not None:
+        task = db.scalar(
+            _lock_if_supported(
+                db,
+                select(EtlaTask).where(
+                    EtlaTask.preparation_id == run.preparation_id,
+                    EtlaTask.resolved_intent == "hybrid",
+                ),
+            )
+        )
+        if task is not None and task.execution_run_id is None:
+            task.execution_run_id = run.id
+            db.flush()
+
+    if task is None:
+        return None
+
+    if task.status is EtlaTaskStatus.SUCCEEDED:
+        return task
+
+    if run.status in (ExecutionRunStatus.PENDING, ExecutionRunStatus.RUNNING):
+        if task.status is not EtlaTaskStatus.EXECUTING_MIGRATION:
+            task.status = EtlaTaskStatus.EXECUTING_MIGRATION
+            _append_step(
+                task,
+                "hybrid_execution",
+                run.status.value,
+                {"execution_run_id": str(run.id)},
+            )
+            db.commit()
+            db.refresh(task)
+        return task
+
+    if run.status in (ExecutionRunStatus.FAILED, ExecutionRunStatus.CANCELLED):
+        reason = run.error or f"受管迁移执行终态为 {run.status.value}，未进入对账"
+        if task.status is not EtlaTaskStatus.FAILED or task.error != reason[:512]:
+            task.status = EtlaTaskStatus.FAILED
+            task.error = reason[:512]
+            _append_step(
+                task,
+                "hybrid_execution",
+                run.status.value,
+                {"execution_run_id": str(run.id), "error": task.error},
+            )
+            record_audit(
+                db,
+                event_type=EVENT_ORCHESTRATOR_TASK_FAILED,
+                actor=actor,
+                project_id=task.project_id,
+                run_id=run.id,
+                version_id=task.pipeline_version_id,
+                preparation_id=task.preparation_id,
+                payload={"task_id": str(task.id), "stage": "execution", "error": task.error},
+            )
+            db.commit()
+            db.refresh(task)
+        return task
+
+    if run.status is ExecutionRunStatus.SUCCEEDED:
+        return _execute_hybrid_reconciliation(
+            db, task=task, exec_run=run, actor=actor, raise_on_error=False
+        )
+
+    return task
+
+
+def recover_hybrid_tasks(db: Session, *, limit: int = 50) -> list[uuid.UUID]:
+    """维护扫描补偿：恢复因 API/Worker 重启而滞留的 Hybrid 任务（供 maintenance.sweep 调用）。"""
+    candidates = db.scalars(
+        select(EtlaTask)
+        .where(
+            EtlaTask.resolved_intent == "hybrid",
+            EtlaTask.status.in_(
+                (
+                    EtlaTaskStatus.AWAITING_APPROVAL,
+                    EtlaTaskStatus.AWAITING_EXECUTION,
+                    EtlaTaskStatus.EXECUTING_MIGRATION,
+                    EtlaTaskStatus.RECONCILING_TARGET,
+                )
+            ),
+        )
+        .order_by(EtlaTask.updated_at)
+        .limit(limit)
+    ).all()
+
+    advanced: list[uuid.UUID] = []
+    for task in candidates:
+        before_status = task.status
+        before_exec = task.execution_run_id
+
+        if task.status is EtlaTaskStatus.AWAITING_APPROVAL and task.preparation_id is not None:
+            prep = db.get(Preparation, task.preparation_id)
+            if prep is not None and (
+                prep.status
+                in (
+                    PreparationStatus.APPROVED,
+                    PreparationStatus.COMMITTED,
+                    PreparationStatus.REJECTED,
+                    PreparationStatus.EXPIRED,
+                )
+                or prep.is_expired
+            ):
+                updated = advance_hybrid_after_approval(
+                    db, preparation_id=prep.id, actor_user_id=task.created_by
+                )
+                if updated is not None and (
+                    updated.status != before_status or updated.execution_run_id != before_exec
+                ):
+                    advanced.append(task.id)
+            continue
+
+        if task.execution_run_id is None and task.preparation_id is not None:
+            existing_run = db.scalar(
+                select(ExecutionRun)
+                .where(ExecutionRun.preparation_id == task.preparation_id)
+                .order_by(ExecutionRun.created_at.desc())
+                .limit(1)
+            )
+            if existing_run is not None:
+                updated = sync_hybrid_task_for_execution(
+                    db, run_id=existing_run.id, actor="system:maintenance"
+                )
+                if updated is not None and (
+                    updated.status != before_status or updated.execution_run_id != before_exec
+                ):
+                    advanced.append(task.id)
+            continue
+
+        if task.execution_run_id is not None:
+            run = db.get(ExecutionRun, task.execution_run_id)
+            if run is None:
+                continue
+            if run.status in (
+                ExecutionRunStatus.SUCCEEDED,
+                ExecutionRunStatus.FAILED,
+                ExecutionRunStatus.CANCELLED,
+            ) or (
+                run.status is ExecutionRunStatus.RUNNING
+                and task.status is not EtlaTaskStatus.EXECUTING_MIGRATION
+            ):
+                updated = sync_hybrid_task_for_execution(
+                    db, run_id=run.id, actor="system:maintenance"
+                )
+                if updated is not None and updated.status != before_status:
+                    advanced.append(task.id)
+
+    return advanced
 
 
 def reconcile_hybrid_task(
@@ -860,52 +1539,21 @@ def reconcile_hybrid_task(
 
     if task.resolved_intent != "hybrid":
         raise ResourceConflict("仅 hybrid 任务支持迁移后对账阶段")
-    if task.status not in (EtlaTaskStatus.AWAITING_EXECUTION, EtlaTaskStatus.FAILED):
+    if task.status not in (
+        EtlaTaskStatus.AWAITING_EXECUTION,
+        EtlaTaskStatus.EXECUTING_MIGRATION,
+        EtlaTaskStatus.FAILED,
+    ):
         raise ResourceConflict(f"任务当前状态为 {task.status.value}，无法执行迁移后对账")
     if task.target_datasource_id is None:
         raise ResourceConflict("缺少目标数据源，无法执行迁移后对账")
 
     _require_succeeded_pre_analysis(db, task)
     exec_run = _require_succeeded_execution_run(db, task, payload.execution_run_id)
-    task.execution_run_id = exec_run.id
-
-    task.status = EtlaTaskStatus.RECONCILING_TARGET
-    task.error = None
-    db.commit()
-
-    try:
-        report = _run_full_table_reconciliation(db, task=task, exec_run=exec_run, user=user)
-        task.reconciliation_report = report
-        task.status = EtlaTaskStatus.SUCCEEDED
-        _append_step(
-            task,
-            "hybrid_post_reconcile",
-            "succeeded",
-            {
-                "execution_run_id": str(exec_run.id),
-                "consistent": report["consistent"],
-                "discrepancy_count": len(report.get("discrepancies") or []),
-            },
-        )
-        record_audit(
-            db,
-            event_type=EVENT_ORCHESTRATOR_RECONCILED,
-            actor=f"user:{user.id}",
-            project_id=task.project_id,
-            payload={
-                "task_id": str(task.id),
-                "execution_run_id": str(exec_run.id),
-                "consistent": report["consistent"],
-                "row_count_delta": report.get("row_count_delta"),
-                "discrepancies": (report.get("discrepancies") or [])[:10],
-            },
-        )
-        db.commit()
-        db.refresh(task)
-        return task
-    except Exception as exc:
-        task.status = EtlaTaskStatus.FAILED
-        task.error = exc.message[:512] if isinstance(exc, AppError) else str(exc)[:512]
-        _append_step(task, "hybrid_post_reconcile", "failed", {"error": task.error})
-        db.commit()
-        raise
+    return _execute_hybrid_reconciliation(
+        db,
+        task=task,
+        exec_run=exec_run,
+        actor=f"user:{user.id}",
+        raise_on_error=True,
+    )

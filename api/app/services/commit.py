@@ -121,6 +121,7 @@ def commit_preparation(
     user_id: uuid.UUID,
     expected_fingerprint: str,
     environment: str | None = None,
+    commit: bool = True,
 ) -> CommitResult:
     """执行 Commit（API-08）。调用方负责角色与租户校验。"""
     # 授权类动作的前置门槛（FR-39）：证据链不可信时不再签发新的执行授权。
@@ -220,8 +221,11 @@ def commit_preparation(
             "risk_level": preparation.risk_level.value,
         },
     )
-    db.commit()
-    db.refresh(run)
+    if commit:
+        db.commit()
+        db.refresh(run)
+    else:
+        db.flush()
 
     logger.info(
         "Commit 已受理 run=%s version=%s artifact=%s",

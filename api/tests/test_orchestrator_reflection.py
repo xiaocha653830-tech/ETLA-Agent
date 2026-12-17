@@ -359,3 +359,53 @@ def test_parse_prompt_includes_unsupported_engine_guard():
     )
     assert "Kafka" in messages[0].content
     assert "算子选择器" in messages[0].content
+
+
+def test_missing_target_table_skips_reflection_and_warns_user():
+    """目标表在目标库探查结果中不存在时，跳过无效反思修复并给出清晰用户提示。"""
+    plan_missing_target = json.dumps(
+        {
+            "name": "同步到不存在的新表",
+            "description": "测试目标表缺失直接提示",
+            "source_table": "orders",
+            "target_table": "huadong_product",
+            "field_mappings": [
+                {"source_field": "id", "target_field": "id", "transform": None}
+            ],
+            "unmapped_source_fields": [],
+            "warnings": [],
+        },
+        ensure_ascii=False,
+    )
+    # 仅准备 3 次响应（parse / match / plan），绝不进入第 4 次 repair 调用
+    llm = FakeLLMClient([PARSE_OK, MATCH_OK, plan_missing_target])
+    graph = build_generation_graph(llm, InMemorySaver(), max_repair_attempts=2)
+
+    result = graph.invoke(_initial("run-missing-tgt"), _config("thread-missing-tgt"))
+
+    assert len(llm.calls) == 3
+    assert result["gate_report"]["passed"] is False
+    assert any(
+        "huadong_product" in w and "尚未真实存在" in w and "元数据探查" in w
+        for w in result["warnings"]
+    )
+
+
+def test_reflection_timeout_preserves_generated_plan_with_warning():
+    """反思修复阶段发生模型超时时，降级保留上游已生成方案与门禁报告，不丢弃整条任务。"""
+    from app.core.errors import ModelTimeout
+
+    class _TimeoutOnRepairLLM(FakeLLMClient):
+        def complete_json(self, messages, *, temperature=0.0):
+            if len(self.calls) >= 3:
+                raise ModelTimeout("模型调用超时（APITimeoutError）")
+            return super().complete_json(messages, temperature=temperature)
+
+    llm = _TimeoutOnRepairLLM([PARSE_OK, MATCH_WITH_DEPRECATED_ATTR, PLAN_OK])
+    graph = build_generation_graph(llm, InMemorySaver(), max_repair_attempts=2)
+
+    result = graph.invoke(_initial("run-repair-timeout"), _config("thread-repair-timeout"))
+
+    assert result["plan"]["target_table"] == "ods_orders"
+    assert result["gate_report"]["passed"] is False
+    assert any("自动反思修复未完成" in w and "超时" in w for w in result["warnings"])

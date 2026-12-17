@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import CurrentUser, DbSession, ensure_role, require_project_member
 from app.core.errors import ResourceNotFound
 from app.models.approval import Approval, Preparation, PreparationStatus
+from app.models.etla_task import EtlaTask
 from app.models.identity import Membership, User, UserRole
 from app.models.version import PipelineVersion
 from app.schemas.approval import (
@@ -26,6 +27,7 @@ from app.schemas.approval import (
     PreparationSummaryOut,
 )
 from app.services.approval import create_preparation, decide
+from app.services.etla_orchestrator import advance_hybrid_after_approval
 
 preparation_router = APIRouter(prefix="/preparations", tags=["preparations"])
 approval_router = APIRouter(prefix="/approvals", tags=["approvals"])
@@ -41,12 +43,25 @@ def _authorized_preparation(
     return preparation, membership
 
 
+def _attach_hybrid_task_id(db: Session, preparation: Preparation) -> PreparationOut:
+    """补充关联的 Hybrid 任务 ID（普通 ETL 准备单为 None），便于审批台告知自动 Commit 行为。"""
+    hybrid_task_id = db.scalar(
+        select(EtlaTask.id).where(
+            EtlaTask.preparation_id == preparation.id,
+            EtlaTask.resolved_intent == "hybrid",
+        )
+    )
+    out = PreparationOut.model_validate(preparation)
+    out.hybrid_task_id = hybrid_task_id
+    return out
+
+
 @preparation_router.post(
     "", response_model=PreparationOut, status_code=status.HTTP_201_CREATED
 )
 def create(
     payload: PreparationCreateRequest, user: CurrentUser, db: DbSession
-) -> Preparation:
+) -> PreparationOut:
     """API-06：为已冻结版本生成准备单并开启双维审批（FR-21 / FR-22）。
 
     反复调用返回同一份准备单（幂等）——审批人多次打开审批台不应产生多份准备单。
@@ -59,7 +74,8 @@ def create(
     # 只有发起方能提交审批；审批人自己生成准备单等于把「申请」与「审批」并到一处
     ensure_role(membership, UserRole.MAKER)
 
-    return create_preparation(db, version=version, user_id=user.id)
+    preparation = create_preparation(db, version=version, user_id=user.id)
+    return _attach_hybrid_task_id(db, preparation)
 
 
 @preparation_router.get("", response_model=list[PreparationSummaryOut])
@@ -81,9 +97,9 @@ def list_preparations(
 @preparation_router.get("/{preparation_id}", response_model=PreparationOut)
 def get_preparation(
     preparation_id: uuid.UUID, user: CurrentUser, db: DbSession
-) -> Preparation:
+) -> PreparationOut:
     preparation, _ = _authorized_preparation(db, preparation_id, user)
-    return preparation
+    return _attach_hybrid_task_id(db, preparation)
 
 
 @approval_router.post("/{approval_id}/decide", response_model=PreparationOut)
@@ -92,18 +108,19 @@ def submit_decision(
     payload: ApprovalDecisionRequest,
     user: CurrentUser,
     db: DbSession,
-) -> Preparation:
+) -> PreparationOut:
     """API-07：提交一次审批决定（FR-23 / FR-24）。
 
     返回更新后的**整份准备单**：审批台的下一步动作取决于「另一维还差不差」，
-    只回一个槽位会逼前端再查一次。
+    只回一个槽位会逼前端再查一次。若该准备单归属 Hybrid 任务且双维均已通过，
+    Unified Orchestrator 将在审批落库后自动执行 Commit（普通 ETL 保持人工 Commit）。
     """
     approval = db.get(Approval, approval_id)
     if approval is None:
         raise ResourceNotFound("审批槽位不存在")
 
     membership = require_project_member(approval.project_id, user, db)
-    return decide(
+    preparation = decide(
         db,
         approval=approval,
         membership=membership,
@@ -111,3 +128,8 @@ def submit_decision(
         decision=payload.decision,
         comment=payload.comment,
     )
+    advance_hybrid_after_approval(
+        db, preparation_id=preparation.id, actor_user_id=user.id
+    )
+    db.refresh(preparation)
+    return _attach_hybrid_task_id(db, preparation)

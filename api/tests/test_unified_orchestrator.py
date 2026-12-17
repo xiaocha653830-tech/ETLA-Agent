@@ -321,47 +321,32 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
     )
     assert confirm_resp.status_code == 200, confirm_resp.text
     confirmed = confirm_resp.json()
-    assert confirmed["status"] == "awaiting_execution"
+    assert confirmed["status"] == "awaiting_approval"
     assert confirmed["pipeline_run_id"] is not None
+    assert confirmed["pipeline_version_id"] is not None
+    assert confirmed["preparation_id"] is not None
 
     # 验证 Analysis 结构化证据确实进入 ETL Plan Prompt
     plan_prompt = "\n".join(m.content for m in etl_llm.calls[2] if m.role == "user")
     assert "前置 Analysis 只读分析证据" in plan_prompt
     assert "SELECT region, SUM(amount) AS total FROM orders GROUP BY region" in plan_prompt
 
-    # 阶段 3：未关联 ExecutionRun 时拒绝对账
+    # 阶段 3：等待审批/未关联 ExecutionRun 时拒绝对账
     missing_exec = client.post(
         f"/api/v1/orchestrator/tasks/{task['id']}/reconcile",
         json={"target_question": "核对 dwd_orders"},
         headers=hybrid_world["headers"],
     )
     assert missing_exec.status_code == 409
-    assert "ExecutionRun" in missing_exec.json()["message"]
 
-    # 创建归属当前迁移流程的 Preparation + ExecutionRun，先验证 running 状态拒绝对账
+    # 复用自动创建的 Preparation 创建归属当前迁移流程的 ExecutionRun，先验证 running 状态拒绝对账
     with session_factory() as db:
-        version = db.scalar(
-            select(PipelineVersion).where(
-                PipelineVersion.run_id == uuid.UUID(confirmed["pipeline_run_id"])
-            )
-        )
-        assert version is not None
-        prep = Preparation(
-            project_id=uuid.UUID(hybrid_world["project_id"]),
-            version_id=version.id,
-            created_by=version.created_by,
-            status=PreparationStatus.COMMITTED,
-            risk_level=RiskLevel.P3,
-            fingerprint="f" * 64,
-            impact_scope={},
-            data_grading={},
-            budget={},
-            rollback_plan={},
-            risk_reasons=[],
-            expires_at=datetime.now(UTC) + timedelta(hours=1),
-        )
-        db.add(prep)
-        db.flush()
+        from app.models.etla_task import EtlaTask, EtlaTaskStatus
+
+        version = db.get(PipelineVersion, uuid.UUID(confirmed["pipeline_version_id"]))
+        prep = db.get(Preparation, uuid.UUID(confirmed["preparation_id"]))
+        assert version is not None and prep is not None
+        prep.status = PreparationStatus.COMMITTED
         exec_run = ExecutionRun(
             project_id=uuid.UUID(hybrid_world["project_id"]),
             version_id=version.id,
@@ -369,9 +354,14 @@ def test_orchestrator_hybrid_full_lifecycle_with_reconciliation_and_audit(
             created_by=version.created_by,
             status=ExecutionRunStatus.RUNNING,
             environment="dev",
-            artifact="f" * 64,
+            artifact=str(version.sha256),
         )
         db.add(exec_run)
+        db.flush()
+        task_obj = db.get(EtlaTask, uuid.UUID(task["id"]))
+        assert task_obj is not None
+        task_obj.execution_run_id = exec_run.id
+        task_obj.status = EtlaTaskStatus.EXECUTING_MIGRATION
         db.commit()
         exec_run_id = str(exec_run.id)
 
@@ -512,28 +502,12 @@ def test_create_hybrid_from_existing_analysis_and_detect_reconciliation_discrepa
     ).json()
 
     with session_factory() as db:
-        version = db.scalar(
-            select(PipelineVersion).where(
-                PipelineVersion.run_id == uuid.UUID(confirmed["pipeline_run_id"])
-            )
-        )
-        assert version is not None
-        prep = Preparation(
-            project_id=uuid.UUID(hybrid_world["project_id"]),
-            version_id=version.id,
-            created_by=version.created_by,
-            status=PreparationStatus.COMMITTED,
-            risk_level=RiskLevel.P3,
-            fingerprint="d" * 64,
-            impact_scope={},
-            data_grading={},
-            budget={},
-            rollback_plan={},
-            risk_reasons=[],
-            expires_at=datetime.now(UTC) + timedelta(hours=1),
-        )
-        db.add(prep)
-        db.flush()
+        from app.models.etla_task import EtlaTask, EtlaTaskStatus
+
+        version = db.get(PipelineVersion, uuid.UUID(confirmed["pipeline_version_id"]))
+        prep = db.get(Preparation, uuid.UUID(confirmed["preparation_id"]))
+        assert version is not None and prep is not None
+        prep.status = PreparationStatus.COMMITTED
         exec_run = ExecutionRun(
             project_id=uuid.UUID(hybrid_world["project_id"]),
             version_id=version.id,
@@ -541,9 +515,14 @@ def test_create_hybrid_from_existing_analysis_and_detect_reconciliation_discrepa
             created_by=version.created_by,
             status=ExecutionRunStatus.SUCCEEDED,
             environment="dev",
-            artifact="d" * 64,
+            artifact=str(version.sha256),
         )
         db.add(exec_run)
+        db.flush()
+        task_obj = db.get(EtlaTask, uuid.UUID(task["id"]))
+        assert task_obj is not None
+        task_obj.execution_run_id = exec_run.id
+        task_obj.status = EtlaTaskStatus.EXECUTING_MIGRATION
         db.commit()
         exec_run_id = str(exec_run.id)
 
@@ -653,10 +632,15 @@ def test_hybrid_reconcile_rejects_unrelated_execution_run_and_retry_cannot_bypas
         json={"requirement": "同步 orders 到 dwd_orders"},
         headers=hybrid_world["headers"],
     ).json()
-    assert confirmed["status"] == "awaiting_execution"
+    assert confirmed["status"] == "awaiting_approval"
 
     # 构造一个属于另一独立 PipelineVersion（不属于当前 pipeline_run_id）的 SUCCEEDED ExecutionRun
     with session_factory() as db:
+        from app.models.etla_task import EtlaTask, EtlaTaskStatus
+
+        task_obj = db.get(EtlaTask, uuid.UUID(task["id"]))
+        assert task_obj is not None
+        task_obj.status = EtlaTaskStatus.EXECUTING_MIGRATION
         cur_version = db.scalar(
             select(PipelineVersion).where(
                 PipelineVersion.run_id == uuid.UUID(confirmed["pipeline_run_id"])
