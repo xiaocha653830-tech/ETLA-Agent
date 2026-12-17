@@ -1,4 +1,4 @@
-# ETLA-Agent v2.0 — 双引擎数据集成与智能分析学习平台
+# ETLA-Agent v2.0 — 双引擎数据集成与智能分析平台
 
 > **ETLA = Extract · Transform · Load · Analysis**
 > 本文档完全基于仓库当前实际代码梳理，既是项目总览，也是一份可直接对照源码阅读的**架构与业务流程说明书**。
@@ -9,7 +9,7 @@
 
 ### 1.1 ETLA 含义与项目定位
 
-**ETLA-Agent** 是一个面向 **Agent Application Development** 学习与工程实践的开源全栈项目（MVP 定位，非企业商业级生产套件）。
+**ETLA-Agent** 是一个面向 **Agent 应用工程** 的全栈双引擎数据集成与智能分析方案，提供从自然语言问数、受控数据迁移、双维治理审批到迁移后全表对账的完整工程闭环。
 
 它试图解决数据工程中一个常见痛点：**「先看清数据，再安全搬运数据，最后验证搬运结果」**。传统 ETL 工具只管数据搬运，独立 NL2SQL 工具只管查数，二者割裂。ETLA-Agent 将两套能力收口到同一个平台：
 
@@ -258,12 +258,12 @@ ETLA-Agent/
 ├── docs/                 # 项目文档：架构设计、PRD/SPEC、实现状态追踪与运维手册
 ├── .github/              # CI：GitHub Actions 离线自动化测试、Lint 与前端构建
 ├── docker-compose.yml    # 基础设施：PostgreSQL / Redis / Vault / Qdrant / Elasticsearch
-└── README.md             # 项目入口与架构学习指南
+└── README.md             # 项目入口与架构说明文档
 ```
 
 ### 5.2 第二层：后端核心代码结构（`api/app/`）
 
-> 注：异步任务目录在 `api/app/worker/`（并非 `api/app/tasks/`）。当前 `services/` 保持扁平结构以减少 MVP 阶段的重构噪音，下面按业务职责分组标注。
+> 注：异步任务目录在 `api/app/worker/`（并非 `api/app/tasks/`）。当前 `services/` 保持扁平结构以降低跨模块引用复杂度，下面按业务职责分组标注。
 
 ```text
 api/app/
@@ -514,7 +514,7 @@ erDiagram
 
 ---
 
-## 10. 核心代码阅读路线（推荐学习顺序）
+## 10. 核心代码阅读路线
 
 建议第一次阅读项目的开发者严格按以下 9 步由浅入深阅读：
 
@@ -591,7 +591,7 @@ cd web && npm run test && npm run build
 - **`SemanticOverlay` 存储**：当前为进程内字典缓存，重启进程后需重新通过 `PUT /semantic-overlay` 下发。
 - **审批别名回流**：核心提取与增量索引函数已实现，尚未自动挂载到审批通过回调。
 
-### 尚未实现（MVP 范围外，留作后续扩展参考）
+### 后续演进方向（尚未实现）
 - `SemanticOverlay` 独立数据库表持久化与多 Worker 共享；
 - Analysis / ETL Plan 生成 / Hybrid 对账的 Celery 全面异步化（当前为请求内同步或 SSE 线程流）；
 - 真实 MySQL 8.0 + Apache Doris 2.1.7 + SeaTunnel 环境下的跨库 Hybrid 全表对账端到端复验；
