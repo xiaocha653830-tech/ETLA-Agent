@@ -26,14 +26,19 @@ def test_qdrant_and_es_http_stores_enforce_four_dim_filters_and_never_delete_ind
 
     def fake_qdrant(method, url, body, timeout):
         qdrant_calls.append((method, url, body))
-        if method == "GET" and url.endswith("/collections/etl_col_v1"):
+        if method == "GET" and url.endswith("/collections/etl_col_v1_doris"):
             return 200, {"status": "ok"}
         if method == "POST" and url.endswith("/points/search"):
             return 200, {"result": []}
         return 200, {"status": "ok"}
 
     scope = MetadataScope(
-        tenant_id="t1", project_id="p1", datasource_id="ds1", profile_id="prof1", engine="doris"
+        tenant_id="t1",
+        project_id="p1",
+        datasource_id="ds1",
+        datasource_name="Doris目标库",
+        profile_id="prof1",
+        engine="doris",
     )
     doc_l2 = UnifiedColumnDoc(
         scope=scope,
@@ -63,12 +68,19 @@ def test_qdrant_and_es_http_stores_enforce_four_dim_filters_and_never_delete_ind
     assert q_store.upsert_columns([doc_l2], {pid: [0.1, 0.2, 0.3, 0.4]}) == 1
     q_store.search_columns(scope=scope, query_vector=[0.1, 0.2, 0.3, 0.4], table_name="ods_orders")
     q_store.delete_by_profile(
-        tenant_id="t1", project_id="p1", datasource_id="ds1", profile_id="prof1"
+        tenant_id="t1", project_id="p1", datasource_id="ds1", profile_id="prof1", engine="doris"
     )
 
-    # 绝不发起 DELETE collection
+    # 验证按引擎分集合（etl_col_v1_doris）且写入 datasource_name，绝不发起 DELETE collection
     assert not any(m == "DELETE" for m, _, _ in qdrant_calls)
-    search_body = [b for m, u, b in qdrant_calls if u.endswith("/points/search")][0]
+    upsert_urls = [u for m, u, _ in qdrant_calls if "/points?wait=true" in u]
+    assert upsert_urls and upsert_urls[0].endswith("/collections/etl_col_v1_doris/points?wait=true")
+    upsert_body = [b for m, u, b in qdrant_calls if "/points?wait=true" in u][0]
+    assert upsert_body["points"][0]["payload"]["datasource_name"] == "Doris目标库"
+    search_url, search_body = [(u, b) for m, u, b in qdrant_calls if u.endswith("/points/search")][
+        0
+    ]
+    assert search_url.endswith("/collections/etl_col_v1_doris/points/search")
     must_keys = {item["key"] for item in search_body["filter"]["must"]}
     assert {"tenant_id", "project_id", "datasource_id", "profile_id", "table_name"} == must_keys
 
@@ -88,10 +100,13 @@ def test_qdrant_and_es_http_stores_enforce_four_dim_filters_and_never_delete_ind
     assert written == 2  # 只写了 doc_l2 的 2 个枚举值，doc_l3 被硬拦截
     bulk_body = [b for m, u, b in es_calls if "_bulk" in u][0]
     assert "13800138000" not in str(bulk_body)
+    assert "etl_value_catalog_v1_doris" in str(bulk_body)
+    assert "Doris目标库" in str(bulk_body)
     assert not any(m == "DELETE" for m, _, _ in es_calls)
 
     es_store.search_by_values(scope=scope, values=["华东"], table_name="ods_orders")
-    es_search = [b for m, u, b in es_calls if u.endswith("/_search")][0]
+    es_search_url, es_search = [(u, b) for m, u, b in es_calls if u.endswith("/_search")][0]
+    assert es_search_url.endswith("/etl_value_catalog_v1_doris/_search")
     filter_fields = {
         next(iter(f.get("term", f.get("terms", {})).keys()))
         for f in es_search["query"]["bool"]["filter"]

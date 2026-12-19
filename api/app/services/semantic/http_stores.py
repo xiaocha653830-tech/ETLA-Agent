@@ -9,6 +9,7 @@
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError
@@ -22,6 +23,14 @@ from app.services.semantic.stores import (
 )
 
 HttpTransport = Callable[[str, str, dict[str, Any] | str | None, float], tuple[int, dict[str, Any]]]
+
+
+def _engine_suffix(engine: str | None) -> str:
+    """将数据源引擎名规整为安全的集合/索引后缀（如 mysql / postgresql / doris）。"""
+    raw = re.sub(r"[^a-z0-9_]+", "_", str(engine or "").strip().lower()).strip("_")
+    if not raw or raw == "unknown":
+        return ""
+    return raw
 
 
 def default_http_transport(
@@ -54,7 +63,7 @@ def default_http_transport(
 
 
 class QdrantColumnStore:
-    """Qdrant REST 适配器：幂等建集合 + 四维 Filter 检索 + 确定性 UUIDv5 增量更新。"""
+    """Qdrant REST 适配器：按引擎分集合 + 四维 Filter 检索 + 确定性 UUIDv5 增量更新。"""
 
     def __init__(
         self,
@@ -63,26 +72,36 @@ class QdrantColumnStore:
         collection_name: str,
         vector_size: int,
         timeout: float = 1.5,
+        partition_by_engine: bool = True,
         transport: HttpTransport = default_http_transport,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._collection = collection_name
         self._vector_size = vector_size
         self._timeout = timeout
+        self._partition_by_engine = partition_by_engine
         self._transport = transport
-        self._initialized = False
+        self._initialized_collections: set[str] = set()
 
-    def ensure_collection(self) -> None:
+    def collection_for(self, engine: str | None = None) -> str:
+        """按引擎类型解析物理集合名（如 etl_columns_v1_mysql / _postgresql / _doris）。"""
+        if not self._partition_by_engine:
+            return self._collection
+        suffix = _engine_suffix(engine)
+        return f"{self._collection}_{suffix}" if suffix else self._collection
+
+    def ensure_collection(self, engine: str | None = None) -> str:
         """幂等建集合与 Payload 索引；已存在时绝不删除重建。"""
-        if self._initialized:
-            return
+        coll = self.collection_for(engine)
+        if coll in self._initialized_collections:
+            return coll
         status, _ = self._transport(
-            "GET", f"{self._base}/collections/{self._collection}", None, self._timeout
+            "GET", f"{self._base}/collections/{coll}", None, self._timeout
         )
         if status == 404:
             self._transport(
                 "PUT",
-                f"{self._base}/collections/{self._collection}",
+                f"{self._base}/collections/{coll}",
                 {"vectors": {"size": self._vector_size, "distance": "Cosine"}},
                 self._timeout,
             )
@@ -90,31 +109,35 @@ class QdrantColumnStore:
                 "tenant_id",
                 "project_id",
                 "datasource_id",
+                "datasource_name",
                 "profile_id",
+                "engine",
                 "table_name",
             ):
                 self._transport(
                     "PUT",
-                    f"{self._base}/collections/{self._collection}/index",
+                    f"{self._base}/collections/{coll}/index",
                     {"field_name": field, "field_schema": "keyword"},
                     self._timeout,
                 )
-        self._initialized = True
+        self._initialized_collections.add(coll)
+        return coll
 
     def upsert_columns(
         self,
         docs: list[UnifiedColumnDoc],
         vectors_by_point_id: dict[str, list[float]],
     ) -> int:
-        self.ensure_collection()
-        points: list[dict[str, Any]] = []
+        grouped: dict[str, list[dict[str, Any]]] = {}
         for doc in docs:
+            coll = self.ensure_collection(doc.scope.engine)
+            bucket = grouped.setdefault(coll, [])
             for facet, text in doc.facets():
                 pid = deterministic_point_id(doc.scope, doc.table_name, doc.column_name, facet)
                 vec = vectors_by_point_id.get(pid)
                 if vec is None:
                     continue
-                points.append(
+                bucket.append(
                     {
                         "id": pid,
                         "vector": vec,
@@ -122,6 +145,7 @@ class QdrantColumnStore:
                             "tenant_id": doc.scope.tenant_id,
                             "project_id": doc.scope.project_id,
                             "datasource_id": doc.scope.datasource_id,
+                            "datasource_name": doc.scope.datasource_name,
                             "profile_id": doc.scope.profile_id,
                             "engine": doc.scope.engine,
                             "table_name": doc.table_name,
@@ -139,15 +163,18 @@ class QdrantColumnStore:
                         },
                     }
                 )
-        if not points:
-            return 0
-        self._transport(
-            "PUT",
-            f"{self._base}/collections/{self._collection}/points?wait=true",
-            {"points": points},
-            self._timeout,
-        )
-        return len(points)
+        total = 0
+        for coll, points in grouped.items():
+            if not points:
+                continue
+            self._transport(
+                "PUT",
+                f"{self._base}/collections/{coll}/points?wait=true",
+                {"points": points},
+                self._timeout,
+            )
+            total += len(points)
+        return total
 
     def search_columns(
         self,
@@ -158,6 +185,7 @@ class QdrantColumnStore:
         top_k: int = 5,
         score_threshold: float = 0.25,
     ) -> list[ColumnSearchHit]:
+        coll = self.collection_for(scope.engine)
         must: list[dict[str, Any]] = [
             {"key": "tenant_id", "match": {"value": scope.tenant_id}},
             {"key": "project_id", "match": {"value": scope.project_id}},
@@ -169,7 +197,7 @@ class QdrantColumnStore:
 
         _, resp = self._transport(
             "POST",
-            f"{self._base}/collections/{self._collection}/points/search",
+            f"{self._base}/collections/{coll}/points/search",
             {
                 "vector": query_vector,
                 "filter": {"must": must},
@@ -187,6 +215,7 @@ class QdrantColumnStore:
                     tenant_id=str(pl["tenant_id"]),
                     project_id=str(pl["project_id"]),
                     datasource_id=str(pl["datasource_id"]),
+                    datasource_name=str(pl.get("datasource_name") or ""),
                     profile_id=str(pl["profile_id"]),
                     engine=str(pl.get("engine") or "unknown"),
                 ),
@@ -213,28 +242,40 @@ class QdrantColumnStore:
         return sorted(best.values(), key=lambda h: h.score, reverse=True)[:top_k]
 
     def delete_by_profile(
-        self, *, tenant_id: str, project_id: str, datasource_id: str, profile_id: str
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        datasource_id: str,
+        profile_id: str,
+        engine: str | None = None,
     ) -> int:
-        self._transport(
-            "POST",
-            f"{self._base}/collections/{self._collection}/points/delete?wait=true",
-            {
-                "filter": {
-                    "must": [
-                        {"key": "tenant_id", "match": {"value": tenant_id}},
-                        {"key": "project_id", "match": {"value": project_id}},
-                        {"key": "datasource_id", "match": {"value": datasource_id}},
-                        {"key": "profile_id", "match": {"value": profile_id}},
-                    ]
-                }
-            },
-            self._timeout,
+        targets = (
+            [self.collection_for(engine)]
+            if engine
+            else sorted(self._initialized_collections | {self._collection})
         )
-        return 1
+        for coll in targets:
+            self._transport(
+                "POST",
+                f"{self._base}/collections/{coll}/points/delete?wait=true",
+                {
+                    "filter": {
+                        "must": [
+                            {"key": "tenant_id", "match": {"value": tenant_id}},
+                            {"key": "project_id", "match": {"value": project_id}},
+                            {"key": "datasource_id", "match": {"value": datasource_id}},
+                            {"key": "profile_id", "match": {"value": profile_id}},
+                        ]
+                    }
+                },
+                self._timeout,
+            )
+        return len(targets)
 
 
 class ESValueStore:
-    """Elasticsearch REST 适配器：仅 L1/L2 枚举值、四维 ``keyword`` 过滤、零删库。"""
+    """Elasticsearch REST 适配器：按引擎分索引 + 仅 L1/L2 枚举值 + 四维 keyword 过滤。"""
 
     def __init__(
         self,
@@ -242,22 +283,32 @@ class ESValueStore:
         base_url: str,
         index_name: str = "etl_value_catalog_v1",
         timeout: float = 1.5,
+        partition_by_engine: bool = True,
         transport: HttpTransport = default_http_transport,
     ) -> None:
         self._base = base_url.rstrip("/")
         self._index = index_name
         self._timeout = timeout
+        self._partition_by_engine = partition_by_engine
         self._transport = transport
-        self._initialized = False
+        self._initialized_indices: set[str] = set()
 
-    def ensure_index(self) -> None:
-        if self._initialized:
-            return
-        status, _ = self._transport("HEAD", f"{self._base}/{self._index}", None, self._timeout)
+    def index_for(self, engine: str | None = None) -> str:
+        """按引擎类型解析物理索引名（如 etl_value_catalog_v1_mysql / _postgresql / _doris）。"""
+        if not self._partition_by_engine:
+            return self._index
+        suffix = _engine_suffix(engine)
+        return f"{self._index}_{suffix}" if suffix else self._index
+
+    def ensure_index(self, engine: str | None = None) -> str:
+        idx = self.index_for(engine)
+        if idx in self._initialized_indices:
+            return idx
+        status, _ = self._transport("HEAD", f"{self._base}/{idx}", None, self._timeout)
         if status == 404:
             self._transport(
                 "PUT",
-                f"{self._base}/{self._index}",
+                f"{self._base}/{idx}",
                 {
                     "mappings": {
                         "dynamic": False,
@@ -265,6 +316,8 @@ class ESValueStore:
                             "tenant_id": {"type": "keyword"},
                             "project_id": {"type": "keyword"},
                             "datasource_id": {"type": "keyword"},
+                            "datasource_name": {"type": "keyword"},
+                            "engine": {"type": "keyword"},
                             "profile_id": {"type": "keyword"},
                             "table_name": {"type": "keyword"},
                             "column_name": {"type": "keyword"},
@@ -277,28 +330,31 @@ class ESValueStore:
                 },
                 self._timeout,
             )
-        self._initialized = True
+        self._initialized_indices.add(idx)
+        return idx
 
     def upsert_values(self, docs: list[UnifiedColumnDoc]) -> int:
-        self.ensure_index()
         lines: list[str] = []
         count = 0
         for doc in docs:
             if doc.sensitivity_level in ("L3", "L4") or not doc.safe_enum_values:
                 continue
+            idx = self.ensure_index(doc.scope.engine)
             for val in doc.safe_enum_values:
                 raw_id = (
                     f"{doc.scope.tenant_id}:{doc.scope.project_id}:{doc.scope.datasource_id}:"
                     f"{doc.scope.profile_id}:{doc.table_name}:{doc.column_name}:{val}"
                 )
                 doc_id = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:32]
-                lines.append(json.dumps({"index": {"_index": self._index, "_id": doc_id}}))
+                lines.append(json.dumps({"index": {"_index": idx, "_id": doc_id}}))
                 lines.append(
                     json.dumps(
                         {
                             "tenant_id": doc.scope.tenant_id,
                             "project_id": doc.scope.project_id,
                             "datasource_id": doc.scope.datasource_id,
+                            "datasource_name": doc.scope.datasource_name,
+                            "engine": doc.scope.engine,
                             "profile_id": doc.scope.profile_id,
                             "table_name": doc.table_name,
                             "column_name": doc.column_name,
@@ -329,6 +385,7 @@ class ESValueStore:
         cleaned = sorted({str(v).strip() for v in values if str(v).strip()})
         if not cleaned:
             return []
+        idx = self.index_for(scope.engine)
         filters: list[dict[str, Any]] = [
             {"term": {"tenant_id": scope.tenant_id}},
             {"term": {"project_id": scope.project_id}},
@@ -341,7 +398,7 @@ class ESValueStore:
 
         _, resp = self._transport(
             "POST",
-            f"{self._base}/{self._index}/_search",
+            f"{self._base}/{idx}/_search",
             {"size": 200, "query": {"bool": {"filter": filters}}},
             self._timeout,
         )
@@ -365,23 +422,37 @@ class ESValueStore:
         return results[:top_k]
 
     def delete_by_profile(
-        self, *, tenant_id: str, project_id: str, datasource_id: str, profile_id: str
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        datasource_id: str,
+        profile_id: str,
+        engine: str | None = None,
     ) -> int:
-        _, resp = self._transport(
-            "POST",
-            f"{self._base}/{self._index}/_delete_by_query",
-            {
-                "query": {
-                    "bool": {
-                        "filter": [
-                            {"term": {"tenant_id": tenant_id}},
-                            {"term": {"project_id": project_id}},
-                            {"term": {"datasource_id": datasource_id}},
-                            {"term": {"profile_id": profile_id}},
-                        ]
-                    }
-                }
-            },
-            self._timeout,
+        targets = (
+            [self.index_for(engine)]
+            if engine
+            else sorted(self._initialized_indices | {self._index})
         )
-        return int(resp.get("deleted") or 0)
+        deleted_total = 0
+        for idx in targets:
+            _, resp = self._transport(
+                "POST",
+                f"{self._base}/{idx}/_delete_by_query",
+                {
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {"term": {"tenant_id": tenant_id}},
+                                {"term": {"project_id": project_id}},
+                                {"term": {"datasource_id": datasource_id}},
+                                {"term": {"profile_id": profile_id}},
+                            ]
+                        }
+                    }
+                },
+                self._timeout,
+            )
+            deleted_total += int(resp.get("deleted") or 0)
+        return deleted_total

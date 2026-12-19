@@ -55,7 +55,13 @@ class ColumnSemanticStore(Protocol):
     ) -> list[ColumnSearchHit]: ...
 
     def delete_by_profile(
-        self, *, tenant_id: str, project_id: str, datasource_id: str, profile_id: str
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        datasource_id: str,
+        profile_id: str,
+        engine: str | None = None,
     ) -> int: ...
 
 
@@ -74,7 +80,13 @@ class ValueCatalogStore(Protocol):
     ) -> list[ValueSearchHit]: ...
 
     def delete_by_profile(
-        self, *, tenant_id: str, project_id: str, datasource_id: str, profile_id: str
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        datasource_id: str,
+        profile_id: str,
+        engine: str | None = None,
     ) -> int: ...
 
 
@@ -166,8 +178,15 @@ class InMemoryColumnSemanticStore:
         return ranked[:top_k]
 
     def delete_by_profile(
-        self, *, tenant_id: str, project_id: str, datasource_id: str, profile_id: str
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        datasource_id: str,
+        profile_id: str,
+        engine: str | None = None,
     ) -> int:
+        _ = engine
         to_delete = [
             pid
             for pid, pt in self._points.items()
@@ -245,8 +264,15 @@ class InMemoryValueCatalogStore:
         return hits[:top_k]
 
     def delete_by_profile(
-        self, *, tenant_id: str, project_id: str, datasource_id: str, profile_id: str
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        datasource_id: str,
+        profile_id: str,
+        engine: str | None = None,
     ) -> int:
+        _ = engine
         to_delete = [
             key
             for key in self._values

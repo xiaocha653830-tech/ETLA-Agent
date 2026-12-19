@@ -23,6 +23,27 @@ from app.main import app
 
 DEFAULT_PASSWORD = "Passw0rd!"
 
+
+@pytest.fixture(autouse=True, scope="session")
+def _force_offline_test_backends() -> Iterator[None]:
+    """确保离线测试绝不连接或污染开发者本地 Docker Qdrant / Elasticsearch / SeaTunnel。"""
+    from app.services.semantic import reset_semantic_runtime
+
+    orig_store = settings.semantic_store_backend
+    orig_emb = settings.embedding_backend
+    orig_dp = settings.data_plane_backend
+    settings.semantic_store_backend = "memory"
+    settings.embedding_backend = "fake"
+    settings.data_plane_backend = "unavailable"
+    reset_semantic_runtime(None)
+    try:
+        yield
+    finally:
+        settings.semantic_store_backend = orig_store
+        settings.embedding_backend = orig_emb
+        settings.data_plane_backend = orig_dp
+        reset_semantic_runtime(None)
+
 # 「已批准并受理」的制品指纹占位；执行链路测试不关心它从哪来，只关心它处处一致
 ARTIFACT = "a" * 64
 

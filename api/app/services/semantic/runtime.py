@@ -159,6 +159,7 @@ class SemanticRuntime:
         profile_id: str | uuid.UUID,
         engine: str,
         tables: list[dict[str, Any]],
+        datasource_name: str = "",
         overlay: SemanticOverlay | None = None,
         raw_enum_by_column: dict[str, list[str]] | None = None,
         previous_profile_id: str | uuid.UUID | None = None,
@@ -173,6 +174,7 @@ class SemanticRuntime:
             tenant_id=tenant_id,
             project_id=proj_str,
             datasource_id=ds_str,
+            datasource_name=datasource_name,
             profile_id=prof_str,
             engine=engine,
         )
@@ -212,6 +214,7 @@ class SemanticRuntime:
                     project_id=proj_str,
                     datasource_id=ds_str,
                     profile_id=str(previous_profile_id),
+                    engine=engine,
                 )
 
             with self._lock:
@@ -247,6 +250,7 @@ class SemanticRuntime:
         project_id: str | uuid.UUID,
         datasource_id: str | uuid.UUID,
         profile_id: str | uuid.UUID,
+        engine: str | None = None,
     ) -> tuple[int, int]:
         """按四维作用域删除指定 Profile 版本的向量与值域索引。"""
         proj_str = str(project_id)
@@ -257,12 +261,14 @@ class SemanticRuntime:
             project_id=proj_str,
             datasource_id=ds_str,
             profile_id=prof_str,
+            engine=engine,
         )
         del_val = self.value_store.delete_by_profile(
             tenant_id=tenant_id,
             project_id=proj_str,
             datasource_id=ds_str,
             profile_id=prof_str,
+            engine=engine,
         )
         with self._lock:
             self._indexed_profiles.discard((tenant_id, proj_str, ds_str, prof_str))
@@ -277,6 +283,7 @@ class SemanticRuntime:
         profile_id: str | uuid.UUID,
         engine: str,
         tables: list[dict[str, Any]],
+        datasource_name: str = "",
     ) -> None:
         """若指定 Profile 尚未进入当前语义索引，按需补齐索引（防冷启动盲区）。"""
         key = (tenant_id, str(project_id), str(datasource_id), str(profile_id))
@@ -289,6 +296,7 @@ class SemanticRuntime:
             profile_id=profile_id,
             engine=engine,
             tables=tables,
+            datasource_name=datasource_name,
         )
 
     def record_approved_plan_feedback(
@@ -312,6 +320,7 @@ class SemanticRuntime:
             tenant_id=tenant_id,
             project_id=project_id,
             datasource_id=target_datasource.id,
+            datasource_name=target_datasource.name,
             profile_id=target_profile.id,
             engine=target_datasource.type.value,
             tables=tables,

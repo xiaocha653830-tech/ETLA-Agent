@@ -228,6 +228,7 @@ def _invoke_graph(
                 tenant_id=tenant_id,
                 project_id=run.project_id,
                 datasource_id=run.target_datasource_id,
+                datasource_name=str(tgt_meta.get("name") or ""),
                 profile_id=tgt_meta.get("profile_id") or "latest",
                 engine=str(tgt_meta.get("type") or "unknown"),
                 tables=tgt_meta.get("tables") or [],

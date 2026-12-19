@@ -255,6 +255,7 @@ def profile(
             tenant_id=tenant_id,
             project_id=datasource.project_id,
             datasource_id=datasource.id,
+            datasource_name=datasource.name,
             profile_id=profile_record.id,
             engine=datasource.type.value,
             tables=(profile_record.schema_json or {}).get("tables") or [],
@@ -305,6 +306,7 @@ def upsert_semantic_overlay(
             tenant_id=tenant_id,
             project_id=datasource.project_id,
             datasource_id=datasource.id,
+            datasource_name=datasource.name,
             profile_id=latest.id,
             engine=datasource.type.value,
             tables=(latest.schema_json or {}).get("tables") or [],
@@ -343,6 +345,7 @@ def delete_profile_semantic_index(
         project_id=datasource.project_id,
         datasource_id=datasource.id,
         profile_id=profile_id,
+        engine=datasource.type.value,
     )
     return {
         "profile_id": str(profile_id),

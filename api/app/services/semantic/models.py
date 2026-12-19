@@ -17,6 +17,7 @@ class MetadataScope(BaseModel):
     tenant_id: str = Field(min_length=1, max_length=64)
     project_id: str = Field(min_length=1, max_length=64)
     datasource_id: str = Field(min_length=1, max_length=64)
+    datasource_name: str = Field(default="", max_length=128)
     profile_id: str = Field(min_length=1, max_length=64)
     engine: str = Field(default="unknown", max_length=32)
 
