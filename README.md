@@ -42,6 +42,35 @@
 | 治理与审计 | RBAC（5 角色）+ Ed25519 Capability + ToolBroker + SHA-256 哈希链 | 职责分离审批、防重放能力令牌、不可篡改审计证据账本 |
 | 前端控制台 | Vue 3 + TypeScript + Vite + Vue Router + Vitest | 实时 SSE 问数、SVG 折线/柱状/饼图、统一 Hybrid 编排与对账视图 |
 
+### 1.4 平台界面预览
+
+以下截图均采自真实端到端演示链路（PostgreSQL 多表聚合只读问数 → Hybrid 自动编排 → 双维人工审批 → SeaTunnel 受管写入 Doris → 全表聚合对账与审计链验证）：
+
+#### ① 智能分析工作台（Analysis Engine）
+受控只读自然语言问数，支持 `sqlglot` AST 安全网关、实时 SSE 进度推送、L3/L4 敏感列动态脱敏与确定性图表推导。
+
+![智能分析工作台](docs/assets/01-analysis-workspace.png)
+
+#### ② 迁移编排与 Hybrid 全表对账（Unified Orchestrator + Studio）
+复用已验证分析证据进入 Hybrid 跨引擎编排，完整展示四阶段进度、源/目标全表聚合对账明细（`COUNT` / `NULL COUNT` / `SUM` 及 `unavailable` 显式标注）与字段映射方案。
+
+![迁移编排与 Hybrid 全表对账](docs/assets/02-studio-hybrid.png)
+
+#### ③ 准备单与双维独立审批（Governance & Approvals）
+清晰呈现影子表写入影响范围、五维执行预算与数据/安全双维职责分离审批状态；Hybrid 模式下双维通过后自动触发受管 Commit。
+
+![准备单与双维独立审批](docs/assets/03-approvals-workspace.png)
+
+#### ④ 受管执行运行中心（Execution Runs）
+追踪 SeaTunnel 异步执行状态、版本内容指纹、读写/拒绝行数统计、Worker 租约心跳与正式表原子发布状态。
+
+![受管执行运行中心](docs/assets/04-runs-workspace.png)
+
+#### ⑤ 不可篡改审计证据台（Audit Trail）
+基于 SHA-256 哈希链与 Ed25519 签名检查点逐条核验每一次受管操作，支持 JSON / NDJSON 离线证据导出与第三方独立复算。
+
+![不可篡改审计证据台](docs/assets/05-audit-workspace.png)
+
 ---
 
 ## 2. 系统全貌
