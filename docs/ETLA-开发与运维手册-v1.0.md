@@ -2,7 +2,7 @@
 
 面向**搭环境、起服务、排查故障**的人。不讲业务流程（那是
 [`USER-GUIDE-ETL-Agent-v1.0.md`](USER-GUIDE-ETL-Agent-v1.0.md) 的事），
-也不讲代码结构（那是 [`SPEC-ETL-Agent-v1.0.md`](SPEC-ETL-Agent-v1.0.md) 的事）。
+也不讲代码结构（那是 [`SPEC-ETLA-技术设计规格书-v1.0.md`](SPEC-ETLA-技术设计规格书-v1.0.md) 的事）。
 
 本文所有命令与端口都在 Windows 11 + Docker Desktop (WSL2) 上**实测过**，
 踩到的坑一并写在正文与第七节。
@@ -128,6 +128,9 @@ DATA_PLANE_BACKEND=seatunnel \
 
 # Beat（必须单实例，多实例会重复投递）
 ./.venv/Scripts/python.exe -m celery -A app.worker.celery_app:celery_app beat -l info
+
+# cmd 
+.\.venv\Scripts\python.exe -m celery -A app.worker.celery_app:celery_app beat -l info
 ```
 
 Linux/macOS 把 `./.venv/Scripts/python.exe` 换成 `./.venv/bin/python` 即可。

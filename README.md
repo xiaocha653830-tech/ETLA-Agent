@@ -626,4 +626,4 @@ cd web && npm run test && npm run build
 - 真实 MySQL 8.0 + Apache Doris 2.1.7 + SeaTunnel 环境下的跨库 Hybrid 全表对账端到端复验；
 - ES 中文分词插件（`analysis-ik`）集成（当前 `etl_value_catalog_v1` 使用 `value.raw` 精确枚举交集与默认 `standard` 分词）。
 
-> 更多详细设计与验收记录见 [`docs/ETLA-ARCHITECTURE.md`](docs/ETLA-ARCHITECTURE.md) 与 [`docs/ETLA-IMPLEMENTATION-STATUS.md`](docs/ETLA-IMPLEMENTATION-STATUS.md)。
+> 更多详细设计与验收记录见 [`docs/ETLA-最终架构设计文档.md`](docs/ETLA-最终架构设计文档.md) 与 [`docs/ETLA-实现状态与验收清单.md`](docs/ETLA-实现状态与验收清单.md)。

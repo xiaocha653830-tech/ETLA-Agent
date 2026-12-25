@@ -1,6 +1,6 @@
 # 生产级 ETLA-Agent 智能数据工程平台 需求规格说明书（PRD v2.0）
 
-> **基线说明**：本文档在 [`PRD-ETL-Agent-v1.0.md`](./PRD-ETL-Agent-v1.0.md) 基础上全面升级，反映当前已落地的 **ETLA（Extract / Transform / Load / Analysis）** 智能数据工程 Agent 平台真实产品能力与安全红线。
+> **基线说明**：本文档在 [`PRD-ETLA-产品需求文档-v1.0.md`](./PRD-ETLA-产品需求文档-v1.0.md) 基础上全面升级，反映当前已落地的 **ETLA（Extract / Transform / Load / Analysis）** 智能数据工程 Agent 平台真实产品能力与安全红线。
 
 ---
 

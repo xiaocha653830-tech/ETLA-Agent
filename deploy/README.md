@@ -2,7 +2,7 @@
 
 ETLA-Agent 数据面依赖的本地环境：**Apache Doris 2.1.7**（目标库）+ **Apache SeaTunnel 2.3.13**（搬运引擎）。
 
-来源依据：`docs/SPEC-ETL-Agent-v1.0.md` §11.1 的 V1 / V2 结论。
+来源依据：`docs/SPEC-ETLA-技术设计规格书-v1.0.md` §11.1 的 V1 / V2 结论。
 
 ```
 deploy/
